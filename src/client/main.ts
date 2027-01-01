@@ -27,6 +27,7 @@ import { VoiceCall, type VoiceSignal, type VoiceState, type VoiceFailure } from 
    play is entirely local and unchanged when not online. */
 
 type BoardStyle = 'majlis' | 'desert' | 'andalus';
+type ThemeMode = 'dark' | 'light';
 type Mode = 'bot' | 'local' | 'online';
 type LocalMode = 'bot' | 'local';
 type ColorChoice = 'w' | 'b' | 'random';
@@ -54,6 +55,7 @@ interface Settings {
   /** settings schema version; v2 = Andalus default board migration */
   v: number;
   lang: Lang;
+  theme: ThemeMode;
   style: BoardStyle;
   pieceSet: PieceSetId;
   coordinates: boolean;
@@ -74,7 +76,7 @@ const settings: Settings = loadSettings();
 function loadSettings(): Settings {
   const base: Settings = {
     v: 2,
-    lang: 'ar', style: 'andalus', pieceSet: 'majlis', coordinates: true, hint: true, focus: false,
+    lang: 'ar', theme: 'dark', style: 'andalus', pieceSet: 'majlis', coordinates: true, hint: true, focus: false,
     evalBar: false, sound: true, mode: 'bot',
     level: 'medium', colorChoice: 'w', tcIndex: 3,
   };
@@ -111,8 +113,16 @@ function loadSettings(): Settings {
     if (q.get('eval') === '0') merged.evalBar = false;
     const lang = q.get('lang');
     if (lang === 'ar' || lang === 'en') merged.lang = lang;
+    const theme = q.get('theme');
+    if (theme === 'light' || theme === 'dark') merged.theme = theme;
   } catch { /* no URL access */ }
+  if (merged.theme !== 'light' && merged.theme !== 'dark') merged.theme = 'dark';
   return merged;
+}
+function applyTheme(theme: ThemeMode): void {
+  document.documentElement.dataset.theme = theme;
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', theme === 'light' ? '#f5f2eb' : '#12110f');
 }
 function saveSettings(): void {
   try {
@@ -372,6 +382,7 @@ const ICONS: Record<string, string> = {
 function buildApp(): void {
   document.documentElement.lang = settings.lang;
   document.documentElement.dir = settings.lang === 'ar' ? 'rtl' : 'ltr';
+  applyTheme(settings.theme);
   document.title = settings.lang === 'ar' ? `${BRAND.nameAr} | ${BRAND.nameEn}` : `${BRAND.nameEn} | ${BRAND.nameAr}`;
 
   const menuItem = (id: string, icon: string, label: string): string =>
@@ -438,7 +449,7 @@ function buildApp(): void {
 
       <aside class="panel" id="panel">
         <div class="sheet-head">
-          <button class="btn sheet-back" id="btn-sheet-back">← ${esc(L('backToGame'))}</button>
+          <button class="btn sheet-back" id="btn-sheet-back">${settings.lang === 'ar' ? '→' : '←'} ${esc(L('backToGame'))}</button>
           <h2 id="sheet-title"></h2>
         </div>
         <div class="tab-body" id="tab-body"></div>
@@ -2777,7 +2788,7 @@ function renderHomeTab(body: HTMLElement): void {
     </div>
     <p class="field-note">${esc(L('guestFullPlay'))}</p>
     ${totals.games > 0 ? `
-    <div>
+    <div class="section-block">
       <h3>${esc(L('yourStats'))}</h3>
       <div class="home-stats">
         <div><strong>${fmtNum(totals.games)}</strong><span>${esc(L('games'))}</span></div>
@@ -2786,7 +2797,7 @@ function renderHomeTab(body: HTMLElement): void {
         <div><strong>${fmtNum(totals.losses)}</strong><span>${esc(L('losses'))}</span></div>
       </div>
     </div>` : ''}
-    <div>
+    <div class="section-block">
       <h3>${esc(L('previousGames'))}</h3>
       ${!p || p.history.length === 0
         ? `<div class="note">${esc(L('historyEmpty'))}</div>`
@@ -2899,6 +2910,12 @@ function renderSettingsTab(body: HTMLElement): void {
       ${esc(styleName(style))}
     </button>`;
   look.innerHTML = `
+    <div class="field"><label>${esc(L('appearance'))}</label>
+      ${segButtons('theme', [
+        { value: 'dark', label: L('themeDark') },
+        { value: 'light', label: L('themeLight') },
+      ], settings.theme, L('appearance'))}
+    </div>
     <div class="field"><label>${esc(L('boardStyle'))}</label>
       <div class="style-swatches">
         ${swatch('andalus', '#f0dcba', '#a9714a')}
@@ -2969,7 +2986,10 @@ function renderSettingsTab(body: HTMLElement): void {
   });
   look.querySelectorAll<HTMLButtonElement>('[data-seg]').forEach((b) => {
     b.addEventListener('click', () => {
-      if (b.dataset.seg === 'sound') {
+      if (b.dataset.seg === 'theme') {
+        settings.theme = b.dataset.value === 'light' ? 'light' : 'dark';
+        applyTheme(settings.theme);
+      } else if (b.dataset.seg === 'sound') {
         settings.sound = b.dataset.value === 'on';
         setSoundEnabled(settings.sound);
       } else if (b.dataset.seg === 'coords') {
@@ -3277,7 +3297,7 @@ function renderChatTab(body: HTMLElement): void {
       </div>
       ${onlineMode
         ? `<p class="field-note" id="voice-status" role="status">${esc(voiceStatusText())}</p>
-           ${oppId ? `<div class="action-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+           ${oppId ? `<div class="chat-mod-row">
              <button class="btn small" id="btn-mute-opp">${esc(oppMuted ? L('unmutePlayer') : L('mutePlayer'))}</button>
              <button class="btn small danger" id="btn-report-opp">${esc(L('reportPlayer'))}</button>
            </div>` : ''}`
@@ -3397,15 +3417,15 @@ function renderProfileTab(body: HTMLElement): void {
       <div class="big-avatar" aria-hidden="true">${avatarHtml(p.avatar, 'w')}</div>
       <div>
         <h2 dir="auto">${esc(displayName())} ${flagHtml(p.country, settings.lang)}</h2>
-        <div>${totals.games} ${esc(L('games'))} · ${totals.wins} ${esc(L('wins'))} · ${totals.draws} ${esc(L('draws'))} · ${totals.losses} ${esc(L('losses'))}</div>
+        <div class="profile-meta">${totals.games} ${esc(L('games'))} · ${totals.wins} ${esc(L('wins'))} · ${totals.draws} ${esc(L('draws'))} · ${totals.losses} ${esc(L('losses'))}</div>
       </div>
     </div>
     <div class="note">${esc(L('profileHonest'))}</div>
-    <button class="btn" id="btn-google" style="display:flex;align-items:center;justify-content:center;gap:10px;background:#fff;color:#1f1f1f;border-color:#dadce0">
+    <button class="btn google-btn" id="btn-google">
       <svg width="20" height="20" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/></svg>
       ${esc(L('googleSignIn'))}
     </button>
-    ${storedToken() ? `<button class="btn small danger" id="btn-logout-online" style="margin-top:8px">${esc(L('signOutOnline'))}</button>` : ''}
+    ${storedToken() ? `<button class="btn small danger" id="btn-logout-online">${esc(L('signOutOnline'))}</button>` : ''}
     <div class="field"><label for="name-input">${esc(L('yourName'))}</label>
       <div class="chat-row">
         <input type="text" id="name-input" dir="auto" maxlength="40" value="${esc(p.name)}" placeholder="${esc(L('guest'))}">
