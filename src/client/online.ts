@@ -23,7 +23,23 @@ export interface OnlineUser {
   name: string;
   country: string | null;
   isGuest: boolean;
-  ratings: { bullet: number; blitz: number; rapid: number; classical: number };
+  ratings: { bullet: number; blitz: number; rapid: number; classical: number; overall?: number };
+  overallGames?: number;
+  overallWins?: number;
+  overallDraws?: number;
+  overallLosses?: number;
+}
+
+export interface AuthConfig {
+  googleConfigured: boolean;
+  googleClientId: string | null;
+}
+
+export interface GoogleAuthResult {
+  user: OnlineUser;
+  claimed: boolean;
+  existingAccountConflict: boolean;
+  previousGuestRating: number | null;
 }
 
 export interface OnlinePlayer {
@@ -129,6 +145,7 @@ export class OnlineError extends Error {
 
 const TOKEN_KEY = 'keshat-online-token-v1';
 const USER_KEY = 'keshat-online-user-v1';
+const ONBOARDED_KEY = 'keshat-onboarded-v1';
 
 function storageGet(key: string): string | null {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -161,6 +178,51 @@ function saveIdentity(token: string, user: OnlineUser): void {
 function clearIdentity(): void {
   storageRemove(TOKEN_KEY);
   storageRemove(USER_KEY);
+}
+
+export function hasCompletedOnboarding(): boolean {
+  return storageGet(ONBOARDED_KEY) === '1';
+}
+
+export function markOnboardingComplete(): void {
+  storageSet(ONBOARDED_KEY, '1');
+}
+
+export function saveStoredUser(user: OnlineUser): void {
+  storageSet(USER_KEY, JSON.stringify(user));
+}
+
+export async function fetchAuthConfig(): Promise<AuthConfig> {
+  try {
+    const data = await api<{ googleConfigured?: boolean; googleClientId?: string | null }>('/api/health');
+    return {
+      googleConfigured: Boolean(data.googleConfigured && data.googleClientId),
+      googleClientId: typeof data.googleClientId === 'string' && data.googleClientId ? data.googleClientId : null,
+    };
+  } catch {
+    return { googleConfigured: false, googleClientId: null };
+  }
+}
+
+export async function signInWithGoogle(credential: string): Promise<GoogleAuthResult> {
+  const data = await api<{
+    token: string;
+    user: OnlineUser;
+    claimed?: boolean;
+    existingAccountConflict?: boolean;
+    previousGuestRating?: number | null;
+  }>('/api/auth/google', {
+    method: 'POST',
+    body: JSON.stringify({ credential }),
+  }, true);
+  saveIdentity(data.token, data.user);
+  markOnboardingComplete();
+  return {
+    user: data.user,
+    claimed: Boolean(data.claimed),
+    existingAccountConflict: Boolean(data.existingAccountConflict),
+    previousGuestRating: typeof data.previousGuestRating === 'number' ? data.previousGuestRating : null,
+  };
 }
 
 async function api<T>(path: string, init: RequestInit = {}, auth = false): Promise<T> {
@@ -373,7 +435,7 @@ export function inviteUrl(code: string): string {
 
 /** Arabic share text for the invite link (WhatsApp / share sheet / copy). */
 export function inviteShareText(code: string): string {
-  return `تعال العب معي كشات! طاولتي جاهزة، ادخل من الرابط والعب فورًا كضيف — بدون تسجيل:\n${inviteUrl(code)}`;
+  return `يلا نلعب شطرنج؟ جهزت لك طاولة، ادخل من الرابط ونبدأ.\n${inviteUrl(code)}`;
 }
 
 export function whatsappShareUrl(code: string): string {

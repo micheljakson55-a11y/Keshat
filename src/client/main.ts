@@ -9,15 +9,19 @@ import {
   LocalProfileStore, categoryFor,
   type Profile, type ProfileStore, type GameResult,
 } from './profile';
-import { playSound, setSoundEnabled } from './sound';
+import { playSound, setSoundEnabled, setSoundVolume, unlockAudio } from './sound';
+import { qrCodeSvg } from './qr';
 import { flagHtml, hydrateFlags, pickerCountries, isCountryCode } from './countries';
 import {
   TableConnection, ensureGuest, listTables, createTable, getTable, quickMatch,
   inviteUrl, inviteShareText, whatsappShareUrl, syncProfileIfGuest, storedUser,
   storedToken, logout, submitReport, listServerGames,
+  hasCompletedOnboarding, markOnboardingComplete, fetchAuthConfig, signInWithGoogle,
+  saveStoredUser,
   OnlineError,
   type Seat, type SeatColor, type TableSummary, type TableInfo, type OnlineGame,
   type OnlineChatEntry, type OnlinePlayer, type ConnectionStatus, type ServerGameRecord,
+  type AuthConfig,
 } from './online';
 import { VoiceCall, type VoiceSignal, type VoiceState, type VoiceFailure } from './voice';
 
@@ -63,6 +67,7 @@ interface Settings {
   focus: boolean;
   evalBar: boolean;
   sound: boolean;
+  soundVolume: number;
   mode: LocalMode;
   level: BotLevel;
   colorChoice: ColorChoice;
@@ -77,7 +82,7 @@ function loadSettings(): Settings {
   const base: Settings = {
     v: 2,
     lang: 'ar', theme: 'dark', style: 'andalus', pieceSet: 'majlis', coordinates: true, hint: true, focus: false,
-    evalBar: false, sound: true, mode: 'bot',
+    evalBar: false, sound: true, soundVolume: 0.75, mode: 'bot',
     level: 'medium', colorChoice: 'w', tcIndex: 3,
   };
   let merged = base;
@@ -117,6 +122,11 @@ function loadSettings(): Settings {
     if (theme === 'light' || theme === 'dark') merged.theme = theme;
   } catch { /* no URL access */ }
   if (merged.theme !== 'light' && merged.theme !== 'dark') merged.theme = 'dark';
+  if (typeof merged.soundVolume !== 'number' || !Number.isFinite(merged.soundVolume)) {
+    merged.soundVolume = 0.75;
+  } else {
+    merged.soundVolume = Math.max(0, Math.min(1, merged.soundVolume));
+  }
   return merged;
 }
 function applyTheme(theme: ThemeMode): void {
@@ -178,8 +188,8 @@ let zenMode = (() => {
   return settings.focus;
 })();
 let localVoiceMuted = false;
-type PlayChoice = 'online' | 'bot' | 'local';
-let playChoice: PlayChoice = 'online';
+type PlayChoice = 'friend' | 'online' | 'bot' | 'local';
+let playChoice: PlayChoice = 'friend';
 let activeTab: Tab = (() => {
   try {
     const q = new URLSearchParams(window.location.search);
@@ -248,8 +258,10 @@ interface OnlineState {
   rematchTheirs: boolean;
   readySent: boolean;
   startedToastShown: boolean;
-  pendingMove: { id: string; frozenClocks: Record<Color, number> | null } | null;
+  pendingMove: { id: string; to: Square; frozenClocks: Record<Color, number> | null } | null;
   serverPgn: string | null;
+  isQuickmatch?: boolean;
+  quickmatchSlow?: boolean;
   voice: VoiceCall | null;
   voiceState: VoiceState;
   voiceFailure: VoiceFailure;
@@ -674,9 +686,11 @@ function renderBoard(rebuild = false): void {
     }
   }
   pieceEls = next;
+  const pendingSq = online?.pendingMove?.to ?? null;
   for (const p of pieceEls) {
     p.el.dataset.square = p.square;
     p.el.classList.toggle('lifted', p.square === selected);
+    p.el.classList.toggle('pending', pendingSq !== null && p.square === pendingSq);
     p.el.classList.toggle('mine', isHumanTurn() && p.color === game.turn());
     if (!p.el.classList.contains('dragging')) placePiece(p);
   }
@@ -887,8 +901,11 @@ function afterMove(move: Move): void {
     clockStarted = true;
     lastTickAt = performance.now();
   }
-  if (game.isCheckmate() || game.isDraw() || game.isStalemate()) playSound('end');
+  if (game.isCheckmate()) playSound('checkmate');
+  else if (game.isDraw() || game.isStalemate()) playSound('draw');
   else if (game.isCheck()) playSound('check');
+  else if (move.promotion) playSound('promotion');
+  else if (move.flags.includes('k') || move.flags.includes('q') || move.san.startsWith('O-O')) playSound('castle');
   else if (move.captured) playSound('capture');
   else playSound('move');
   renderAll();
@@ -1069,7 +1086,10 @@ function finishGame(
   endHeadline = headline;
   endSub = sub;
   if (botTimer) { window.clearTimeout(botTimer); botTimer = null; }
-  playSound('end');
+  if (endKind === 'win') playSound('victory');
+  else if (endKind === 'loss') playSound('defeat');
+  else if (endKind === 'draw') playSound('draw');
+  else playSound('end');
   clearSelection();
   renderAll();
   showResultDialog();
@@ -1633,31 +1653,219 @@ async function shareGameCard(): Promise<void> {
   toast(L('cardDownloaded'));
 }
 
-/* ---------------- invite ---------------- */
-async function invite(): Promise<void> {
-  if (isOnline() && online) {
-    const url = inviteUrl(online.code);
-    if (navigator.share) {
-      try {
-        await navigator.share({ title: L('appName'), text: inviteShareText(online.code), url });
+/* ---------------- invite & QR modal ---------------- */
+let authConfigPromise: Promise<AuthConfig> | null = null;
+let googleScriptPromise: Promise<boolean> | null = null;
+let quickmatchTimer: number | null = null;
+
+function clearQuickmatchTimer(): void {
+  if (quickmatchTimer !== null) {
+    window.clearTimeout(quickmatchTimer);
+    quickmatchTimer = null;
+  }
+}
+
+function getAuthConfig(): Promise<AuthConfig> {
+  if (!authConfigPromise) authConfigPromise = fetchAuthConfig();
+  return authConfigPromise;
+}
+
+function loadGoogleIdentityScript(): Promise<boolean> {
+  if (typeof window === 'undefined') return Promise.resolve(false);
+  if ((window as unknown as { google?: { accounts?: { id?: unknown } } }).google?.accounts?.id) {
+    return Promise.resolve(true);
+  }
+  if (!googleScriptPromise) {
+    googleScriptPromise = new Promise<boolean>((resolve) => {
+      const existing = document.querySelector<HTMLScriptElement>('script[data-keshat-gis="1"]');
+      if (existing) {
+        existing.addEventListener('load', () => resolve(true), { once: true });
+        existing.addEventListener('error', () => resolve(false), { once: true });
         return;
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
       }
-    }
-    try {
-      await navigator.clipboard.writeText(inviteShareText(online.code));
-      toast(L('onlineLinkCopied'));
-    } catch {
-      toast(L('shareFailed'));
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.dataset.keshatGis = '1';
+      script.addEventListener('load', () => resolve(true), { once: true });
+      script.addEventListener('error', () => resolve(false), { once: true });
+      document.head.appendChild(script);
+    });
+  }
+  return googleScriptPromise;
+}
+
+function handleGoogleCredential(credential: string, onDone?: () => void): void {
+  void signInWithGoogle(credential)
+    .then((res) => {
+      if (profile && res.user.name && res.user.name !== profile.name) {
+        void store.updateName(res.user.name).then((u) => { profile = u; renderBars(); });
+      }
+      if (res.existingAccountConflict) {
+        const prev = res.previousGuestRating !== null ? ` (${fmtNum(res.previousGuestRating)})` : '';
+        toast(`${L('googleConflictNote')}${prev}`);
+      } else if (res.claimed) {
+        toast(L('guestClaimedSuccess'));
+      } else {
+        toast(L('saved'));
+      }
+      renderBars();
+      renderTab();
+      onDone?.();
+    })
+    .catch(() => {
+      toast(L('googleSignInFailed'));
+    });
+}
+
+async function mountGoogleButton(
+  container: HTMLElement,
+  noteEl: HTMLElement | null,
+  onSignedIn?: () => void,
+): Promise<void> {
+  const cfg = await getAuthConfig();
+  if (!container.isConnected) return;
+  if (!cfg.googleConfigured || !cfg.googleClientId) {
+    container.innerHTML = '';
+    if (noteEl) {
+      noteEl.hidden = false;
+      noteEl.textContent = L('googleNotConfigured');
     }
     return;
   }
-  const url = window.location.href;
-  const text = `${L('inviteText')} ${url}`;
+  const ok = await loadGoogleIdentityScript();
+  if (!container.isConnected) return;
+  const gis = (window as unknown as {
+    google?: {
+      accounts?: {
+        id?: {
+          initialize: (opts: {
+            client_id: string;
+            callback: (resp: { credential?: string }) => void;
+            cancel_on_tap_outside?: boolean;
+          }) => void;
+          renderButton: (el: HTMLElement, opts: Record<string, unknown>) => void;
+        };
+      };
+    };
+  }).google?.accounts?.id;
+  if (!ok || !gis) {
+    if (noteEl) {
+      noteEl.hidden = false;
+      noteEl.textContent = L('googleSignInFailed');
+    }
+    return;
+  }
+  gis.initialize({
+    client_id: cfg.googleClientId,
+    callback: (resp) => {
+      if (resp?.credential) handleGoogleCredential(resp.credential, onSignedIn);
+      else toast(L('googleCancelled'));
+    },
+    cancel_on_tap_outside: true,
+  });
+  container.innerHTML = '';
+  gis.renderButton(container, {
+    theme: settings.theme === 'dark' ? 'filled_black' : 'outline',
+    size: 'large',
+    shape: 'pill',
+    text: 'continue_with',
+    locale: settings.lang === 'ar' ? 'ar' : 'en',
+    width: 300,
+  });
+}
+
+async function triggerProfileGoogleSignIn(): Promise<void> {
+  const cfg = await getAuthConfig();
+  if (!cfg.googleConfigured || !cfg.googleClientId) {
+    toast(L('googleNotConfigured'));
+    return;
+  }
+  const back = document.createElement('div');
+  back.className = 'onboard-back';
+  back.innerHTML = `
+    <div class="onboard-card" role="dialog" aria-modal="true" aria-label="${esc(L('continueGoogle'))}">
+      <div class="onboard-head">
+        <h2>${esc(L('continueGoogle'))}</h2>
+        <p>${esc(L('profileHonest'))}</p>
+      </div>
+      <div class="onboard-google-slot" id="gis-profile-slot"></div>
+      <div class="onboard-google-note" id="gis-profile-note" hidden></div>
+      <div class="onboard-close-row">
+        <button class="btn small" id="gis-profile-close">${esc(L('close'))}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(back);
+  const close = () => back.remove();
+  back.querySelector('#gis-profile-close')?.addEventListener('click', close);
+  back.addEventListener('click', (e) => { if (e.target === back) close(); });
+  const slot = back.querySelector<HTMLElement>('#gis-profile-slot');
+  const note = back.querySelector<HTMLElement>('#gis-profile-note');
+  if (slot) void mountGoogleButton(slot, note, close);
+}
+
+function inviteQrHtml(code: string): string {
+  const svg = qrCodeSvg(inviteUrl(code), { size: 152, label: L('scanQr') });
+  if (!svg) return '';
+  return `<div class="invite-qr-wrap">
+    <div class="invite-qr">${svg}</div>
+    <span class="invite-qr-label">${esc(L('scanQr'))}</span>
+  </div>`;
+}
+
+function openInviteModal(code: string): void {
+  document.querySelector('.invite-modal-back')?.remove();
+  const url = inviteUrl(code);
+  const back = document.createElement('div');
+  back.className = 'onboard-back invite-modal-back';
+  back.innerHTML = `
+    <div class="onboard-card invite-modal-card" role="dialog" aria-modal="true" aria-label="${esc(L('inviteModalTitle'))}">
+      <div class="onboard-head">
+        <h2>${esc(L('inviteModalTitle'))}</h2>
+        <p>${esc(L('createTableNote'))}</p>
+      </div>
+      <div class="invite-code-big">${esc(code)}</div>
+      ${inviteQrHtml(code)}
+      <div class="invite-link" dir="ltr">${esc(url)}</div>
+      <div class="invite-actions">
+        <button class="btn small primary" data-inv="copy-link">${esc(L('onlineCopyLink'))}</button>
+        <button class="btn small" data-inv="copy-code">${esc(L('copyCode'))}</button>
+        <a class="btn small" href="${esc(whatsappShareUrl(code))}" target="_blank" rel="noopener">${esc(L('onlineWhatsApp'))}</a>
+        <button class="btn small" data-inv="share">${esc(L('onlineShare'))}</button>
+      </div>
+      <div class="onboard-close-row">
+        <button class="btn small" data-inv="close">${esc(L('close'))}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(back);
+  const close = () => back.remove();
+  back.addEventListener('click', (e) => { if (e.target === back) close(); });
+  back.querySelectorAll<HTMLElement>('[data-inv]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const act = el.dataset.inv;
+      if (act === 'close') close();
+      else if (act === 'copy-link') {
+        void navigator.clipboard?.writeText(inviteShareText(code))
+          .then(() => toast(L('onlineLinkCopied')))
+          .catch(() => toast(L('shareFailed')));
+      } else if (act === 'copy-code') {
+        void navigator.clipboard?.writeText(code)
+          .then(() => toast(L('codeCopied')))
+          .catch(() => toast(L('shareFailed')));
+      } else if (act === 'share') {
+        void shareInviteCode(code);
+      }
+    });
+  });
+}
+
+async function shareInviteCode(code: string): Promise<void> {
+  const url = inviteUrl(code);
+  const text = inviteShareText(code);
   if (navigator.share) {
     try {
-      await navigator.share({ title: L('appName'), text: L('inviteText'), url });
+      await navigator.share({ title: L('appName'), text, url });
       return;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -1665,10 +1873,131 @@ async function invite(): Promise<void> {
   }
   try {
     await navigator.clipboard.writeText(text);
-    toast(L('copied'));
+    toast(L('onlineLinkCopied'));
   } catch {
     toast(L('shareFailed'));
   }
+}
+
+async function startFriendInvite(): Promise<void> {
+  if (isOnline() && online) {
+    openInviteModal(online.code);
+    return;
+  }
+  if (tablesUi.busy) return;
+  tablesUi.busy = true;
+  toast(L('inviteCreating'));
+  renderTab();
+  try {
+    await ensureOnlineGuest();
+    const chosen = TC_PRESETS[settings.tcIndex] ?? TC_PRESETS[4]; // default 5+3
+    const preset = chosen;
+    const { code, table } = await createTable({
+      initialMs: preset.minutes === null ? null : preset.minutes * 60_000,
+      incrementMs: preset.increment * 1000,
+      rated: false, // private friend games default to relaxed casual
+      visibility: 'private',
+      seat: 'random',
+    });
+    await joinOnlineTable(code, table.seat ?? 'auto');
+  } catch (err) {
+    toast(err instanceof OnlineError && err.offline ? L('inviteOfflineNote') : L('onlineErrorGeneric'));
+  } finally {
+    tablesUi.busy = false;
+    if (activeTab === 'tables' || activeTab === 'play' || activeTab === 'home') renderTab();
+  }
+}
+
+async function invite(): Promise<void> {
+  if (isOnline() && online) {
+    openInviteModal(online.code);
+    return;
+  }
+  await startFriendInvite();
+}
+
+function showOnboardingModal(): void {
+  if (document.querySelector('.onboard-back')) return;
+  const back = document.createElement('div');
+  back.className = 'onboard-back';
+  back.innerHTML = `
+    <div class="onboard-card" role="dialog" aria-modal="true" aria-labelledby="ob-title">
+      <div class="onboard-head">
+        <div class="onboard-mark" aria-hidden="true">${pieceSvg(settings.pieceSet, 'w', 'k')}</div>
+        <h2 id="ob-title">${esc(L('welcomeTitle'))}</h2>
+        <p>${esc(L('welcomeSub'))}</p>
+      </div>
+      <div class="onboard-google-slot" id="ob-google-slot"></div>
+      <div class="onboard-google-note" id="ob-google-note" hidden></div>
+      <div class="onboard-divider"><span>${esc(settings.lang === 'ar' ? 'أو' : 'or')}</span></div>
+      <form class="onboard-guest" id="ob-guest-form">
+        <label for="ob-guest-name">${esc(L('playAsGuest'))}</label>
+        <input id="ob-guest-name" type="text" maxlength="40" dir="auto" autocomplete="nickname"
+               placeholder="${esc(L('guestNamePlaceholder'))}" value="${esc(profile?.name ?? '')}">
+        <button type="submit" class="btn primary play-now">${esc(L('enterMajlis'))}</button>
+      </form>
+      <p class="onboard-note">${esc(L('guestInstantNote'))}</p>
+    </div>`;
+  document.body.appendChild(back);
+
+  const slot = back.querySelector<HTMLElement>('#ob-google-slot');
+  const note = back.querySelector<HTMLElement>('#ob-google-note');
+  if (slot) void mountGoogleButton(slot, note, () => back.remove());
+
+  const form = back.querySelector<HTMLFormElement>('#ob-guest-form');
+  const input = back.querySelector<HTMLInputElement>('#ob-guest-name');
+  form?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const raw = (input?.value ?? '').trim();
+    markOnboardingComplete();
+    if (raw) {
+      void store.updateName(raw).then((updated) => {
+        profile = updated;
+        renderBars();
+        renderTab();
+      });
+    }
+    back.remove();
+  });
+}
+
+function promptInviteGuestName(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const back = document.createElement('div');
+    back.className = 'onboard-back';
+    back.innerHTML = `
+      <div class="onboard-card" role="dialog" aria-modal="true" aria-labelledby="inv-ob-title">
+        <div class="onboard-head">
+          <div class="onboard-mark" aria-hidden="true">${pieceSvg(settings.pieceSet, 'w', 'n')}</div>
+          <h2 id="inv-ob-title">${esc(L('inviteJoinTitle'))}</h2>
+          <p>${esc(L('inviteJoinSub'))}</p>
+        </div>
+        <form class="onboard-guest" id="inv-guest-form">
+          <input id="inv-guest-name" type="text" maxlength="40" dir="auto" autocomplete="nickname"
+                 placeholder="${esc(L('guestNamePlaceholder'))}" autofocus>
+          <button type="submit" class="btn primary play-now">${esc(L('inviteJoinBtn'))}</button>
+        </form>
+      </div>`;
+    document.body.appendChild(back);
+    const input = back.querySelector<HTMLInputElement>('#inv-guest-name');
+    const form = back.querySelector<HTMLFormElement>('#inv-guest-form');
+    form?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const raw = (input?.value ?? '').trim();
+      markOnboardingComplete();
+      if (raw) {
+        void store.updateName(raw).then((updated) => {
+          profile = updated;
+          renderBars();
+          back.remove();
+          resolve();
+        });
+      } else {
+        back.remove();
+        resolve();
+      }
+    });
+  });
 }
 
 /* ---------------- online engine ---------------- */
@@ -1828,7 +2157,10 @@ function finishOnlineGame(result: string, reason: string): void {
   online.startedToastShown = false;
   clearPremove();
   clearSelection();
-  playSound('end');
+  if (endKind === 'win') playSound('victory');
+  else if (endKind === 'loss') playSound('defeat');
+  else if (endKind === 'draw') playSound('draw');
+  else playSound('end');
   stopVoice(true); // voice cleans up at game end; rejoin after a rematch
   renderAll();
   showResultDialog();
@@ -1850,9 +2182,24 @@ function applyRatingsDelta(ratings: unknown): void {
   if (!online || !ratings || typeof ratings !== 'object') return;
   const mine = online.mySeat;
   if (mine !== 'white' && mine !== 'black') return;
-  const entry = (ratings as Record<string, { before: number; after: number } | undefined>)[mine];
+  const map = ratings as Record<string, unknown>;
+  const overall = (map.overall && typeof map.overall === 'object'
+    ? (map.overall as Record<string, { before: number; after: number } | undefined>)[mine]
+    : undefined);
+  const category = map[mine] as { before: number; after: number } | undefined;
+  const entry = (overall && typeof overall.before === 'number' && typeof overall.after === 'number')
+    ? overall
+    : category;
   if (!entry || typeof entry.before !== 'number' || typeof entry.after !== 'number') return;
   ratingDelta = { before: entry.before, after: entry.after };
+  // Keep cached unified online rating fresh immediately
+  if (overall && typeof overall.after === 'number') {
+    const cached = storedUser();
+    if (cached) {
+      cached.ratings = { ...cached.ratings, overall: overall.after };
+      saveStoredUser(cached);
+    }
+  }
   const numEl = document.querySelector<HTMLElement>('#rr-num');
   const deltaEl = document.querySelector<HTMLElement>('#rr-delta');
   if (numEl) numEl.textContent = fmtNum(entry.after);
@@ -1884,6 +2231,7 @@ function pushOnlineChat(entry: OnlineChatEntry): void {
   };
   onlineChat.push(msg);
   if (msg.from === 'them' && senderId && mutedPlayers.has(senderId)) return;
+  if (msg.from === 'them') playSound('notify');
   const log = document.querySelector<HTMLElement>('#chat-log[data-online="1"]');
   if (log) {
     log.insertAdjacentHTML('beforeend',
@@ -1993,8 +2341,10 @@ function handleOnlineEvent(state: OnlineState, type: string, data: Record<string
       const seat = data.seat as Seat | undefined;
       const player = (data.player ?? data.user) as OnlinePlayer | undefined;
       if (state.table && (seat === 'white' || seat === 'black')) {
-        if (player) state.table.seats[seat] = player;
-        else if (state.table.seats[seat] && typeof data.connected === 'boolean') {
+        if (player) {
+          state.table.seats[seat] = player;
+          if (player.id && player.id !== state.myUserId && !onlinePlaying()) playSound('notify');
+        } else if (state.table.seats[seat] && typeof data.connected === 'boolean') {
           (state.table.seats[seat] as OnlinePlayer).connected = data.connected;
         }
       }
@@ -2010,6 +2360,9 @@ function handleOnlineEvent(state: OnlineState, type: string, data: Record<string
       break;
     }
     case 'game_started': {
+      clearQuickmatchTimer();
+      state.isQuickmatch = false;
+      state.quickmatchSlow = false;
       if (data.table) state.table = normalizeTable(data.table as TableInfo);
       else if (state.table) state.table.state = 'playing';
       // Rematch swaps seats server-side: re-derive our seat by identity.
@@ -2060,9 +2413,12 @@ function handleOnlineEvent(state: OnlineState, type: string, data: Record<string
         };
         clocks = onlineClocksNow();
       }
-      const move = data.move as { san?: string } | undefined;
+      const move = data.move as { san?: string; promotion?: string } | undefined;
       const san = move?.san ?? state.game?.moves[state.game.moves.length - 1]?.san ?? '';
-      if (san.includes('#') || san.includes('+')) playSound(san.includes('#') ? 'end' : 'check');
+      if (san.includes('#')) playSound('checkmate');
+      else if (san.includes('+')) playSound('check');
+      else if (move?.promotion || san.includes('=')) playSound('promotion');
+      else if (san.startsWith('O-O')) playSound('castle');
       else if (san.includes('x')) playSound('capture');
       else playSound('move');
       renderAll();
@@ -2089,7 +2445,10 @@ function handleOnlineEvent(state: OnlineState, type: string, data: Record<string
       const by = data.by as SeatColor | undefined;
       if (by) state.drawOfferBy = by;
       const mine = mySeatColor();
-      if (by && mine && by !== colorToSeat(mine)) toast(L('onlineDrawOfferedYou'));
+      if (by && mine && by !== colorToSeat(mine)) {
+        playSound('notify');
+        toast(L('onlineDrawOfferedYou'));
+      }
       if (by && mine && by === colorToSeat(mine)) state.drawOfferMine = true;
       renderOnlineBanner();
       break;
@@ -2141,6 +2500,7 @@ function handleOnlineEvent(state: OnlineState, type: string, data: Record<string
       if (by && mine && by === colorToSeat(mine)) state.rematchMine = true;
       else {
         state.rematchTheirs = true;
+        playSound('notify');
         toast(L('onlineRematchOffered'));
       }
       refreshResultRematchButton();
@@ -2221,15 +2581,18 @@ function doOnlineMove(from: Square, to: Square, promotion?: PieceSymbol): void {
     renderBoard();
     return;
   }
-  // Optimistic: show it now, freeze clocks, server echo confirms.
-  online.pendingMove = { id: '', frozenClocks: clocks ? { ...clocks } : null };
+  // Optimistic: show it now with a subtle pending marker until the server confirms.
+  online.pendingMove = { id: '', to: move.to, frozenClocks: clocks ? { ...clocks } : null };
   const id = online.conn.send('move', {
     from, to, ...(promotion ? { promotion } : {}),
   });
   online.pendingMove.id = id;
   lastMove = { from: move.from, to: move.to };
   clearSelection();
-  if (game.isCheck()) playSound('check');
+  if (game.isCheckmate()) playSound('checkmate');
+  else if (game.isCheck()) playSound('check');
+  else if (move.promotion) playSound('promotion');
+  else if (move.flags.includes('k') || move.flags.includes('q') || move.san.startsWith('O-O')) playSound('castle');
   else if (move.captured) playSound('capture');
   else playSound('move');
   renderAll();
@@ -2376,6 +2739,7 @@ async function joinOnlineTable(code: string, desired: Seat | 'auto'): Promise<vo
 function leaveOnlineTable(startBot: boolean): void {
   const state = online;
   if (!state) return;
+  clearQuickmatchTimer();
   online = null;
   stopVoiceOn(state);
   state.conn?.close();
@@ -2424,12 +2788,24 @@ async function quickOnlineMatch(): Promise<void> {
       return;
     }
     await ensureOnlineGuest();
-    const { code, seat } = await quickMatch({
+    const { code, matched, seat } = await quickMatch({
       initialMs: preset.minutes * 60_000,
       incrementMs: preset.increment * 1000,
       rated: tableForm.rated,
     });
     await joinOnlineTable(code, seat ?? 'auto');
+    if (online && !matched) {
+      online.isQuickmatch = true;
+      online.quickmatchSlow = false;
+      clearQuickmatchTimer();
+      quickmatchTimer = window.setTimeout(() => {
+        if (online?.isQuickmatch && !onlinePlaying() && !gameOver) {
+          online.quickmatchSlow = true;
+          renderOnlineBanner();
+        }
+      }, 25_000);
+      renderOnlineBanner();
+    }
   } catch (err) {
     toast(err instanceof OnlineError && err.offline ? L('onlineOffline') : L('onlineErrorGeneric'));
   } finally {
@@ -2638,9 +3014,11 @@ function inviteBoxHtml(code: string): string {
     <div class="invite-link" dir="ltr">${esc(inviteUrl(code))}</div>
     <div class="invite-actions">
       <button class="btn small primary" data-banner="copy">${esc(L('onlineCopyLink'))}</button>
+      <button class="btn small" data-banner="copy-code">${esc(L('copyCode'))}</button>
       <a class="btn small" data-banner="whatsapp" href="${esc(whatsappShareUrl(code))}" target="_blank" rel="noopener">${esc(L('onlineWhatsApp'))}</a>
       <button class="btn small" data-banner="share">${esc(L('onlineShare'))}</button>
     </div>
+    ${inviteQrHtml(code)}
   </div>`;
 }
 
@@ -2684,15 +3062,27 @@ function renderOnlineBanner(): void {
       <button class="btn small" data-banner="leave">${esc(L('onlineLeave'))}</button></div>`;
   } else if (mine && !onlinePlaying() && !gameOver) {
     const bothSeated = !!state.table?.seats.white && !!state.table?.seats.black;
-    html = `<div class="banner-waiting">
-      <div class="banner-row"><span class="conn-dot on"></span>
-        <strong>${esc(bothSeated ? L('onlineWaitingStart') : L('onlineWaitingOpponent'))}</strong></div>
-      ${bothSeated ? '' : inviteBoxHtml(state.code)}
-      <div class="banner-note">${esc(L('onlineYouAreReady'))}</div>
-      <div class="banner-row">
-        <button class="btn small" data-banner="leave">${esc(L('onlineLeave'))}</button>
-      </div>
-    </div>`;
+    if (state.isQuickmatch && !bothSeated) {
+      html = `<div class="quickmatch-wait">
+        <div class="quickmatch-head"><span class="qm-dot" aria-hidden="true"></span>
+          <span>${esc(state.quickmatchSlow ? L('quickmatchNoOpponent') : L('quickmatchSearching'))}</span></div>
+        <div class="quickmatch-actions">
+          <button class="btn small" data-banner="leave">${esc(L('quickmatchCancel'))}</button>
+          <button class="btn small primary" data-banner="open-invite">${esc(L('quickmatchFallbackFriend'))}</button>
+          ${state.quickmatchSlow ? `<button class="btn small" data-banner="fallback-bot">${esc(L('quickmatchFallbackBot'))}</button>` : ''}
+        </div>
+      </div>`;
+    } else {
+      html = `<div class="banner-waiting">
+        <div class="banner-row"><span class="conn-dot on"></span>
+          <strong>${esc(bothSeated ? L('onlineWaitingStart') : L('onlineWaitingOpponent'))}</strong></div>
+        ${bothSeated ? '' : inviteBoxHtml(state.code)}
+        <div class="banner-note">${esc(L('onlineYouAreReady'))}</div>
+        <div class="banner-row">
+          <button class="btn small" data-banner="leave">${esc(L('onlineLeave'))}</button>
+        </div>
+      </div>`;
+    }
   } else if (gameOver && (state.rematchMine || state.rematchTheirs)) {
     html = `<div class="banner-row">
       <span>${esc(state.rematchMine ? L('onlineRematchWaiting') : L('onlineRematchOffered'))}</span>
@@ -2717,12 +3107,23 @@ function renderOnlineBanner(): void {
     el.addEventListener('click', () => {
       const action = el.dataset.banner;
       if (action === 'leave') leaveOnlineTable(true);
+      else if (action === 'fallback-bot') {
+        leaveOnlineTable(false);
+        settings.mode = 'bot';
+        saveSettings();
+        startGame();
+        showGame();
+      } else if (action === 'open-invite') openInviteModal(state.code);
       else if (action === 'retry') void joinOnlineTable(state.code, state.mySeat ?? 'auto');
       else if (action === 'copy') {
-        void navigator.clipboard?.writeText(inviteUrl(state.code))
+        void navigator.clipboard?.writeText(inviteShareText(state.code))
           .then(() => toast(L('onlineLinkCopied')))
           .catch(() => toast(L('shareFailed')));
-      } else if (action === 'share') void invite();
+      } else if (action === 'copy-code') {
+        void navigator.clipboard?.writeText(state.code)
+          .then(() => toast(L('codeCopied')))
+          .catch(() => toast(L('shareFailed')));
+      } else if (action === 'share') void shareInviteCode(state.code);
       else if (action === 'draw-accept') state.conn?.send('draw_accept', {});
       else if (action === 'draw-decline') {
         state.drawOfferBy = null;
@@ -2770,7 +3171,10 @@ function renderHomeTab(body: HTMLElement): void {
     draws: acc.draws + p.ratings[c].draws,
     losses: acc.losses + p.ratings[c].losses,
   }), { games: 0, wins: 0, draws: 0, losses: 0 }) : { games: 0, wins: 0, draws: 0, losses: 0 };
-  const mainRating = p ? p.ratings[categoryFor(gameTc.minutes)].rating : 1500;
+  const onlineUser = storedUser();
+  const onlineOverall = typeof onlineUser?.ratings.overall === 'number' ? onlineUser.ratings.overall : 1500;
+  const mainRating = onlineUser ? onlineOverall : (p ? p.ratings[categoryFor(gameTc.minutes)].rating : 1500);
+  const mainRatingLabel = onlineUser ? L('onlineRatingLabel') : L('eloLabel');
   const resultLabel = (r: GameResult): string =>
     r === 'win' ? L('resultWin') : r === 'loss' ? L('resultLoss') : L('resultDraw');
   body.innerHTML = `
@@ -2778,18 +3182,18 @@ function renderHomeTab(body: HTMLElement): void {
       <div class="big-avatar" aria-hidden="true">${avatarHtml(p?.avatar ?? '♞', 'w')}</div>
       <div class="home-chip-text">
         <div class="home-name"><span dir="auto">${esc(displayName())}</span>${flagHtml(p?.country ?? '', settings.lang)}</div>
-        <div class="home-rating">${esc(L('eloLabel'))} ${fmtNum(mainRating)}</div>
+        <div class="home-rating">${esc(mainRatingLabel)} ${fmtNum(mainRating)}</div>
       </div>
     </div>
     <button class="btn primary play-now home-main" id="home-play">${esc(L('playNow'))}</button>
     <div class="home-actions">
-      <button class="btn" id="home-invite">${esc(L('invite'))}</button>
-      <button class="btn" id="home-tables">${esc(L('tables'))}</button>
+      <button class="btn" id="home-invite">${esc(L('inviteFriend'))}</button>
+      <button class="btn" id="home-tables">${esc(L('browseTables'))}</button>
     </div>
     <p class="field-note">${esc(L('guestFullPlay'))}</p>
     ${totals.games > 0 ? `
     <div class="section-block">
-      <h3>${esc(L('yourStats'))}</h3>
+      <h3>${esc(L('localBotStatsLabel'))}</h3>
       <div class="home-stats">
         <div><strong>${fmtNum(totals.games)}</strong><span>${esc(L('games'))}</span></div>
         <div><strong>${fmtNum(totals.wins)}</strong><span>${esc(L('wins'))}</span></div>
@@ -2811,7 +3215,7 @@ function renderHomeTab(body: HTMLElement): void {
           </button>`).join('')}
     </div>`;
   body.querySelector('#home-play')?.addEventListener('click', () => goTab('play'));
-  body.querySelector('#home-invite')?.addEventListener('click', () => void invite());
+  body.querySelector('#home-invite')?.addEventListener('click', () => void startFriendInvite());
   body.querySelector('#home-tables')?.addEventListener('click', () => goTab('tables'));
   body.querySelectorAll<HTMLButtonElement>('[data-history]').forEach((b) => {
     b.addEventListener('click', () => {
@@ -2823,16 +3227,17 @@ function renderHomeTab(body: HTMLElement): void {
 }
 
 function renderPlayTab(body: HTMLElement): void {
-  // ONE play section (Abdulrahman, v5): pick how, pick the time, start.
-  const choice = (value: PlayChoice, title: string, desc: string): string => `
-    <button class="play-choice ${playChoice === value ? 'active' : ''}" data-play-choice="${value}"
+  // Clear priority: 1) Play with a friend, 2) Find an opponent, 3) Vs computer, 4) Local / Browse tables.
+  const choice = (value: PlayChoice, title: string, desc: string, primary = false): string => `
+    <button class="play-choice ${playChoice === value ? 'active' : ''} ${primary ? 'play-card-primary' : ''}" data-play-choice="${value}"
             aria-pressed="${playChoice === value}">
       <span class="pc-title">${esc(title)}</span>
       <span class="pc-desc">${esc(desc)}</span>
     </button>`;
   body.innerHTML = `
     <div class="play-choices" role="group" aria-label="${esc(L('mode'))}">
-      ${choice('online', L('playOnline'), L('playOnlineDesc'))}
+      ${choice('friend', L('inviteFriend'), L('inviteFriendDesc'), true)}
+      ${choice('online', L('findOpponent'), L('playOnlineDesc'))}
       ${choice('bot', L('modeBot'), L('playBotDesc'))}
       ${choice('local', L('modeLocal'), L('playLocalDesc'))}
     </div>
@@ -2851,27 +3256,42 @@ function renderPlayTab(body: HTMLElement): void {
         { value: 'random', label: L('random') },
       ], settings.colorChoice)}
     </div>` : ''}
+    ${playChoice === 'online' ? `
+    <div class="field"><label>${esc(L('onlineRated'))} / ${esc(L('onlineCasual'))}</label>
+      ${segButtons('play-rated', [
+        { value: 'rated', label: L('onlineRated') },
+        { value: 'casual', label: L('onlineCasual') },
+      ], tableForm.rated ? 'rated' : 'casual')}
+    </div>` : ''}
     <div class="field"><label for="tc-select">${esc(L('timeControl'))}</label>
       <select id="tc-select">
         ${TC_PRESETS.map((tc, i) =>
           `<option value="${i}" ${i === settings.tcIndex ? 'selected' : ''}>${esc(tcLabel(tc))}${tc.increment ? ` (${tc.increment} ${esc(L('increment'))})` : ''}</option>`).join('')}
       </select>
     </div>
-    <button class="btn primary play-now home-main" id="btn-start-game">${esc(L('startGame'))}</button>
+    <button class="btn primary play-now home-main" id="btn-start-game" ${tablesUi.busy ? 'disabled' : ''}>${esc(
+      playChoice === 'friend' ? L('inviteFriend')
+        : playChoice === 'online' ? L('findOpponent')
+          : L('startGame'),
+    )}</button>
+    <button class="btn" id="btn-browse-tables">${esc(L('browseTables'))}</button>
     <p class="field-note">${esc(L('guestFullPlay'))}</p>`;
 
   body.querySelectorAll<HTMLButtonElement>('[data-play-choice]').forEach((b) => {
     b.addEventListener('click', () => {
       playChoice = b.dataset.playChoice as PlayChoice;
-      if (playChoice !== 'online') {
+      if (playChoice === 'bot' || playChoice === 'local') {
         settings.mode = playChoice;
         saveSettings();
       }
       renderTab();
     });
   });
+  body.querySelector('#btn-browse-tables')?.addEventListener('click', () => goTab('tables'));
   body.querySelector('#btn-start-game')?.addEventListener('click', () => {
-    if (playChoice === 'online') {
+    if (playChoice === 'friend') {
+      void startFriendInvite();
+    } else if (playChoice === 'online') {
       tableForm.tcIndex = settings.tcIndex;
       void quickOnlineMatch();
     } else {
@@ -2886,6 +3306,7 @@ function renderPlayTab(body: HTMLElement): void {
       const value = b.dataset.value as string;
       if (name === 'level') settings.level = value as BotLevel;
       else if (name === 'color') settings.colorChoice = value as ColorChoice;
+      else if (name === 'play-rated') tableForm.rated = value === 'rated';
       else return;
       saveSettings();
       renderTab();
@@ -2941,6 +3362,11 @@ function renderSettingsTab(body: HTMLElement): void {
         { value: 'on', label: L('on') },
         { value: 'off', label: L('off') },
       ], settings.sound ? 'on' : 'off', L('soundOn'))}
+      <div class="volume-row">
+        <label for="sound-volume" class="field-note">${esc(L('soundVolume'))}</label>
+        <input type="range" id="sound-volume" min="0" max="100" step="5" value="${Math.round(settings.soundVolume * 100)}">
+        <span class="volume-pct" id="sound-volume-pct">${Math.round(settings.soundVolume * 100)}%</span>
+      </div>
     </div>
     <div class="field"><label>${esc(L('coordinates'))}</label>
       ${segButtons('coords', [
@@ -3007,6 +3433,18 @@ function renderSettingsTab(body: HTMLElement): void {
       saveSettings();
       renderTab();
     });
+  });
+  const volInput = look.querySelector<HTMLInputElement>('#sound-volume');
+  const volPct = look.querySelector<HTMLElement>('#sound-volume-pct');
+  volInput?.addEventListener('input', () => {
+    const pct = Math.max(0, Math.min(100, Number(volInput.value)));
+    settings.soundVolume = pct / 100;
+    setSoundVolume(settings.soundVolume);
+    if (volPct) volPct.textContent = `${pct}%`;
+    saveSettings();
+  });
+  volInput?.addEventListener('change', () => {
+    if (settings.sound) playSound('select');
   });
   look.querySelector('#btn-lang-settings')?.addEventListener('click', () => {
     settings.lang = settings.lang === 'ar' ? 'en' : 'ar';
@@ -3159,10 +3597,14 @@ function renderTablesTab(body: HTMLElement): void {
     el.addEventListener('click', () => {
       if (!online) return;
       if (el.dataset.banner === 'copy') {
-        void navigator.clipboard?.writeText(inviteUrl(online.code))
+        void navigator.clipboard?.writeText(inviteShareText(online.code))
           .then(() => toast(L('onlineLinkCopied')))
           .catch(() => toast(L('shareFailed')));
-      } else if (el.dataset.banner === 'share') void invite();
+      } else if (el.dataset.banner === 'copy-code') {
+        void navigator.clipboard?.writeText(online.code)
+          .then(() => toast(L('codeCopied')))
+          .catch(() => toast(L('shareFailed')));
+      } else if (el.dataset.banner === 'share') void shareInviteCode(online.code);
     });
   });
 
@@ -3442,8 +3884,20 @@ function renderProfileTab(body: HTMLElement): void {
       <div class="flag-list" id="flag-list"></div>
       <p class="field-note">${esc(L('flagNote'))}</p>
     </div>
+    ${(() => {
+      const ou = storedUser();
+      const overallVal = typeof ou?.ratings.overall === 'number' ? ou.ratings.overall : 1500;
+      const gCount = typeof ou?.overallGames === 'number' ? ou.overallGames : 0;
+      return `<div class="online-rating-card">
+        <div class="or-meta">
+          <span class="or-label">${esc(L('onlineRatingLabel'))}</span>
+          <span class="or-sub">${esc(L('serverBadge'))}${gCount ? ` · ${fmtNum(gCount)} ${esc(L('games'))}` : ''}</span>
+        </div>
+        <span class="or-value">${fmtNum(overallVal)}</span>
+      </div>`;
+    })()}
     <div>
-      <h3>${esc(L('ratings'))}</h3>
+      <h3>${esc(L('categoryRatingsLabel'))} <span class="rating-tag">(${esc(L('localBadge'))})</span></h3>
       <div class="rating-grid">
         ${cats.map((c) => `
           <div class="rating-card">
@@ -3469,7 +3923,7 @@ function renderProfileTab(body: HTMLElement): void {
     </div>
     ${storedToken() ? `<div id="server-games-box"><h3>${esc(L('serverGamesTitle'))} <span class="rating-tag">(${esc(L('serverBadge'))})</span></h3><div id="server-games-list" class="note">…</div></div>` : ''}`;
 
-  body.querySelector('#btn-google')?.addEventListener('click', () => toast(L('googleComing')));
+  body.querySelector('#btn-google')?.addEventListener('click', () => void triggerProfileGoogleSignIn());
   body.querySelector('#btn-logout-online')?.addEventListener('click', () => {
     void logout().then(() => {
       toast(L('signedOutOnline'));
@@ -3614,15 +4068,28 @@ function seedQaPosition(kind: string): void {
 
 async function init(): Promise<void> {
   setSoundEnabled(settings.sound);
+  setSoundVolume(settings.soundVolume);
+  // Unlock WebAudio cleanly on first real gesture (never autoplays on launch).
+  const onGesture = (): void => unlockAudio();
+  document.addEventListener('pointerdown', onGesture, { once: true, passive: true });
+  document.addEventListener('keydown', onGesture, { once: true, passive: true });
+
   profile = await store.getProfile();
   buildApp();
   startGame();
+
+  const isReturning = hasCompletedOnboarding()
+    || Boolean(storedToken())
+    || Boolean(profile?.name?.trim())
+    || Boolean(profile && profile.history.length > 0);
+
   try {
     const params = new URLSearchParams(window.location.search);
     const tableCode = params.get('table');
     if (tableCode && /^[A-Za-z0-9_-]{2,32}$/.test(tableCode)) {
-      // Invite link: straight to the table as a guest, no sign-up wall.
-      // The param stays in the URL so a refresh rejoins the same seat.
+      // Invite link: prioritize joining the table. Ask only for a quick
+      // display name if this visitor is brand new (never force Google).
+      if (!isReturning) await promptInviteGuestName();
       void joinOnlineTable(tableCode, 'auto');
     } else {
       const qa = params.get('qa');
@@ -3638,7 +4105,11 @@ async function init(): Promise<void> {
       } else if (qa === 'takeback') {
         seedQaPosition('mid');
         void confirmModal(L('takebackAsk'), L('allow'), L('refuse'));
-      } else if (qa) seedQaPosition(qa);
+      } else if (qa) {
+        seedQaPosition(qa);
+      } else if (!isReturning) {
+        showOnboardingModal();
+      }
     }
   } catch { /* no URL access */ }
   if ('serviceWorker' in navigator && import.meta.env.PROD) {

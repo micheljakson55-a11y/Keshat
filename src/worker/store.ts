@@ -24,6 +24,8 @@ export type Visibility = 'public' | 'private';
 export type SeatColor = 'white' | 'black';
 /** Lobby category: shared rating categories plus untimed casual. */
 export type TableCategory = TimeControlCategory | 'casual';
+/** Stored rating key: time-control category or unified online rating. */
+export type RatingKey = TimeControlCategory | 'overall';
 
 export interface UserRecord {
   id: string;
@@ -175,7 +177,8 @@ export interface Store {
   createReport(report: ReportRecord): Promise<void>;
 
   getRatings(userId: string): Promise<CategoryRatings>;
-  getRatingDetail(userId: string, category: TimeControlCategory): Promise<RatingDetail>;
+  getRatingDetail(userId: string, category: RatingKey): Promise<RatingDetail>;
+  getOverallRating(userId: string): Promise<RatingDetail>;
 
   /** Insert table meta; returns false on join-code collision (retry). */
   createTable(meta: TableMetaRecord): Promise<boolean>;
@@ -204,12 +207,14 @@ export interface Store {
     game: GameRecord,
     whiteRating: RatingDetail | null,
     blackRating: RatingDetail | null,
+    overallUpdate?: { white: RatingDetail | null; black: RatingDetail | null },
   ): Promise<void>;
   getGame(id: string): Promise<GameRecord | null>;
   listUserGames(userId: string, limit: number, offset: number): Promise<GameRecord[]>;
 }
 
 const CATEGORIES: TimeControlCategory[] = ['bullet', 'blitz', 'rapid', 'classical'];
+const ALL_RATING_KEYS: RatingKey[] = [...CATEGORIES, 'overall'];
 
 function defaultDetail(): RatingDetail {
   return { rating: 1500, rd: 350, volatility: 0.06, games: 0, wins: 0, draws: 0, losses: 0 };
@@ -235,7 +240,7 @@ export class MemoryStore implements Store {
   readonly sessions = new Map<string, SessionRow>(); // tokenHash -> row
   readonly wsTickets = new Map<string, WsTicketRecord & { usedAt: number | null }>();
   readonly reports: ReportRecord[] = [];
-  readonly ratings = new Map<string, Record<TimeControlCategory, RatingDetail>>();
+  readonly ratings = new Map<string, Record<RatingKey, RatingDetail>>();
   readonly tables = new Map<string, TableMetaRecord>();
   readonly games = new Map<string, GameRecord>();
 
@@ -247,6 +252,7 @@ export class MemoryStore implements Store {
       blitz: { ...fresh.blitz, wins: 0, draws: 0, losses: 0 },
       rapid: { ...fresh.rapid, wins: 0, draws: 0, losses: 0 },
       classical: { ...fresh.classical, wins: 0, draws: 0, losses: 0 },
+      overall: defaultDetail(),
     });
   }
 
@@ -355,8 +361,12 @@ export class MemoryStore implements Store {
     return ensureCategoryRatings(rows);
   }
 
-  async getRatingDetail(userId: string, category: TimeControlCategory): Promise<RatingDetail> {
+  async getRatingDetail(userId: string, category: RatingKey): Promise<RatingDetail> {
     return { ...(this.ratings.get(userId)?.[category] ?? defaultDetail()) };
+  }
+
+  async getOverallRating(userId: string): Promise<RatingDetail> {
+    return this.getRatingDetail(userId, 'overall');
   }
 
   async createTable(meta: TableMetaRecord): Promise<boolean> {
@@ -449,6 +459,7 @@ export class MemoryStore implements Store {
     game: GameRecord,
     whiteRating: RatingDetail | null,
     blackRating: RatingDetail | null,
+    overallUpdate?: { white: RatingDetail | null; black: RatingDetail | null },
   ): Promise<void> {
     if (this.games.has(game.id)) throw new Error(`duplicate game ${game.id}`);
     this.games.set(game.id, { ...game });
@@ -461,6 +472,14 @@ export class MemoryStore implements Store {
       if (blackRating && game.blackId) {
         const rows = this.ratings.get(game.blackId);
         if (rows) rows[category] = { ...blackRating };
+      }
+      if (overallUpdate?.white && game.whiteId) {
+        const rows = this.ratings.get(game.whiteId);
+        if (rows) rows.overall = { ...overallUpdate.white };
+      }
+      if (overallUpdate?.black && game.blackId) {
+        const rows = this.ratings.get(game.blackId);
+        if (rows) rows.overall = { ...overallUpdate.black };
       }
     }
   }
@@ -578,7 +597,7 @@ export class D1Store implements Store {
           user.country,
           user.createdAt,
         ),
-      ...CATEGORIES.map((category) =>
+      ...ALL_RATING_KEYS.map((category) =>
         this.db
           .prepare(
             `INSERT INTO ratings (user_id, category, rating, rd, volatility, games, wins, draws, losses, updated_at)
@@ -776,7 +795,7 @@ export class D1Store implements Store {
     return ensureCategoryRatings(partial);
   }
 
-  async getRatingDetail(userId: string, category: TimeControlCategory): Promise<RatingDetail> {
+  async getRatingDetail(userId: string, category: RatingKey): Promise<RatingDetail> {
     const row = await this.db
       .prepare('SELECT * FROM ratings WHERE user_id = ? AND category = ?')
       .bind(userId, category)
@@ -791,6 +810,10 @@ export class D1Store implements Store {
       draws: num(row, 'draws') ?? 0,
       losses: num(row, 'losses') ?? 0,
     };
+  }
+
+  async getOverallRating(userId: string): Promise<RatingDetail> {
+    return this.getRatingDetail(userId, 'overall');
   }
 
   async createTable(meta: TableMetaRecord): Promise<boolean> {
@@ -936,6 +959,7 @@ export class D1Store implements Store {
     game: GameRecord,
     whiteRating: RatingDetail | null,
     blackRating: RatingDetail | null,
+    overallUpdate?: { white: RatingDetail | null; black: RatingDetail | null },
   ): Promise<void> {
     const statements = [
       this.db
@@ -970,7 +994,7 @@ export class D1Store implements Store {
         ),
     ];
     if (game.category !== 'casual') {
-      const upsert = (userId: string | null, detail: RatingDetail | null) => {
+      const upsert = (userId: string | null, category: RatingKey, detail: RatingDetail | null) => {
         if (!userId || !detail) return;
         statements.push(
           this.db
@@ -984,7 +1008,7 @@ export class D1Store implements Store {
             )
             .bind(
               userId,
-              game.category,
+              category,
               detail.rating,
               detail.rd,
               detail.volatility,
@@ -996,8 +1020,12 @@ export class D1Store implements Store {
             ),
         );
       };
-      upsert(game.whiteId, whiteRating);
-      upsert(game.blackId, blackRating);
+      upsert(game.whiteId, game.category, whiteRating);
+      upsert(game.blackId, game.category, blackRating);
+      if (overallUpdate) {
+        upsert(game.whiteId, 'overall', overallUpdate.white);
+        upsert(game.blackId, 'overall', overallUpdate.black);
+      }
     }
     await this.db.batch(statements);
   }

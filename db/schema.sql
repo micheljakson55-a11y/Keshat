@@ -35,11 +35,12 @@ CREATE INDEX IF NOT EXISTS idx_users_google_sub ON users (google_sub);
 
 -- ---------------------------------------------------------------------------
 -- ratings: one Glicko-2 row per user per category.
--- category: 'bullet' | 'blitz' | 'rapid' | 'classical'
+-- category: 'bullet' | 'blitz' | 'rapid' | 'classical' | 'overall'
+-- ('overall' is the unified online rating across all rated time controls.)
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS ratings (
     user_id     TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    category    TEXT NOT NULL CHECK (category IN ('bullet', 'blitz', 'rapid', 'classical')),
+    category    TEXT NOT NULL CHECK (category IN ('bullet', 'blitz', 'rapid', 'classical', 'overall')),
     rating      REAL NOT NULL DEFAULT 1500,
     rd          REAL NOT NULL DEFAULT 350,        -- Glicko-2 rating deviation
     volatility  REAL NOT NULL DEFAULT 0.06,       -- Glicko-2 sigma
@@ -198,3 +199,27 @@ CREATE INDEX IF NOT EXISTS idx_ws_tickets_expires ON ws_tickets (expires_at);
 -- (fresh installs get them from the CREATE TABLE above; do not run both):
 --   ALTER TABLE tables_meta ADD COLUMN host_seat TEXT NOT NULL DEFAULT 'white';
 --   ALTER TABLE tables_meta ADD COLUMN is_quick INTEGER NOT NULL DEFAULT 0;
+--
+-- Migration to add unified 'overall' rating on an existing D1 database
+-- (transactional table rebuild preserving all existing rows):
+--   BEGIN;
+--   CREATE TABLE ratings_new (
+--     user_id     TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+--     category    TEXT NOT NULL CHECK (category IN ('bullet', 'blitz', 'rapid', 'classical', 'overall')),
+--     rating      REAL NOT NULL DEFAULT 1500,
+--     rd          REAL NOT NULL DEFAULT 350,
+--     volatility  REAL NOT NULL DEFAULT 0.06,
+--     games       INTEGER NOT NULL DEFAULT 0,
+--     wins        INTEGER NOT NULL DEFAULT 0,
+--     draws       INTEGER NOT NULL DEFAULT 0,
+--     losses      INTEGER NOT NULL DEFAULT 0,
+--     updated_at  INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000),
+--     PRIMARY KEY (user_id, category)
+--   );
+--   INSERT INTO ratings_new SELECT * FROM ratings;
+--   DROP TABLE ratings;
+--   ALTER TABLE ratings_new RENAME TO ratings;
+--   CREATE INDEX IF NOT EXISTS idx_ratings_leaderboard ON ratings (category, rating DESC);
+--   INSERT OR IGNORE INTO ratings (user_id, category, rating, rd, volatility, games, wins, draws, losses, updated_at)
+--     SELECT id, 'overall', 1500, 350, 0.06, 0, 0, 0, 0, created_at FROM users;
+--   COMMIT;

@@ -217,7 +217,10 @@ export function createWorker(opts: WorkerOptions = {}) {
   }
 
   async function publicUser(store: Store, user: UserRecord): Promise<Record<string, unknown>> {
-    const ratings = await store.getRatings(user.id);
+    const [ratings, overall] = await Promise.all([
+      store.getRatings(user.id),
+      store.getOverallRating(user.id),
+    ]);
     return {
       id: user.id,
       name: user.name,
@@ -229,7 +232,12 @@ export function createWorker(opts: WorkerOptions = {}) {
         blitz: Math.round(ratings.blitz.rating),
         rapid: Math.round(ratings.rapid.rating),
         classical: Math.round(ratings.classical.rating),
+        overall: Math.round(overall.rating),
       },
+      overallGames: overall.games,
+      overallWins: overall.wins,
+      overallDraws: overall.draws,
+      overallLosses: overall.losses,
     };
   }
 
@@ -394,7 +402,14 @@ export function createWorker(opts: WorkerOptions = {}) {
     try {
       /* ---------------- health ---------------- */
       if (pathname === '/api/health' && method === 'GET') {
-        return json(request, env, { ok: true, service: 'keshat', phase: 2, time: now });
+        return json(request, env, {
+          ok: true,
+          service: 'keshat',
+          phase: 2,
+          time: now,
+          googleConfigured: Boolean(env.GOOGLE_CLIENT_ID),
+          googleClientId: env.GOOGLE_CLIENT_ID || null,
+        });
       }
 
       /* ---------------- guest ---------------- */
@@ -455,6 +470,15 @@ export function createWorker(opts: WorkerOptions = {}) {
         const googleName = sanitizeName(profile.name) ?? 'لاعب';
         let user = await store.getUserByGoogleSub(profile.sub);
         let claimed = false;
+        let existingAccountConflict = false;
+        let previousGuestRating: number | null = null;
+        if (user && guestUser?.isGuest && user.id !== guestUser.id) {
+          // Existing Google account already exists: keep the guest row intact
+          // (no silent data loss) and report the conflict honestly to the UI.
+          existingAccountConflict = true;
+          const guestOverall = await store.getOverallRating(guestUser.id);
+          previousGuestRating = Math.round(guestOverall.rating);
+        }
         try {
         if (!user && guestUser?.isGuest) {
           // Claim in place: same id, ratings and history survive; the guest
@@ -468,11 +492,6 @@ export function createWorker(opts: WorkerOptions = {}) {
           claimed = user !== null;
         }
         if (!user) {
-          // Either no guest token, or this Google account already exists as
-          // a separate user (handled above). Merge limitation: if a guest
-          // with history signs into an EXISTING Google account, the guest
-          // row is left untouched and the existing account is returned —
-          // histories are not merged in Phase 2.
           user = {
             id: crypto.randomUUID(),
             name: googleName,
@@ -492,7 +511,13 @@ export function createWorker(opts: WorkerOptions = {}) {
           throw caught;
         }
         const token = await issueToken(store, user.id, 'refresh', now);
-        return json(request, env, { token, user: await publicUser(store, user), claimed });
+        return json(request, env, {
+          token,
+          user: await publicUser(store, user),
+          claimed,
+          existingAccountConflict,
+          previousGuestRating,
+        });
       }
 
       /* ---------------- me ---------------- */

@@ -148,7 +148,7 @@ describe('guest auth + profile', () => {
     const { token, user } = await world.guest('أبو فهد', 'sa');
     expect(token).toMatch(/^ksh_/);
     expect(user).toMatchObject({ name: 'أبو فهد', country: 'SA', isGuest: true });
-    expect(user.ratings).toEqual({ bullet: 1500, blitz: 1500, rapid: 1500, classical: 1500 });
+    expect(user.ratings).toEqual({ bullet: 1500, blitz: 1500, rapid: 1500, classical: 1500, overall: 1500 });
 
     const me = await world.api('GET', '/api/me', { token });
     expect(me.status).toBe(200);

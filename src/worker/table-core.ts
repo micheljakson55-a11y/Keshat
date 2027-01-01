@@ -136,6 +136,8 @@ interface PendingPersist {
   game: GameRecord;
   white: RatingDetail | null;
   black: RatingDetail | null;
+  overallWhite?: RatingDetail | null;
+  overallBlack?: RatingDetail | null;
   ratings: RatingsPayload | null;
   /** True when rating details could not even be fetched; retry recomputes. */
   needsRatingCompute: boolean;
@@ -145,6 +147,10 @@ interface PendingPersist {
 export interface RatingsPayload {
   white: { before: number; after: number };
   black: { before: number; after: number };
+  overall?: {
+    white: { before: number; after: number };
+    black: { before: number; after: number };
+  };
 }
 
 /** JSON-safe room state for DO storage (connections are not persisted). */
@@ -794,10 +800,14 @@ export class TableRoom {
     const category = record.category;
     let whiteDetail: RatingDetail;
     let blackDetail: RatingDetail;
+    let whiteOverall: RatingDetail;
+    let blackOverall: RatingDetail;
     try {
-      [whiteDetail, blackDetail] = await Promise.all([
+      [whiteDetail, blackDetail, whiteOverall, blackOverall] = await Promise.all([
         this.store.getRatingDetail(record.whiteId, category),
         this.store.getRatingDetail(record.blackId, category),
+        this.store.getOverallRating(record.whiteId),
+        this.store.getOverallRating(record.blackId),
       ]);
     } catch {
       this.pendingPersist = {
@@ -812,6 +822,11 @@ export class TableRoom {
       blackDetail,
       scoreWhite as 0 | 0.5 | 1,
     );
+    const [newWhiteOverall, newBlackOverall] = updateAfterGame(
+      whiteOverall,
+      blackOverall,
+      scoreWhite as 0 | 0.5 | 1,
+    );
     const tally = (detail: RatingDetail, score: number): RatingDetail => ({
       ...detail,
       wins: detail.wins + (score === 1 ? 1 : 0),
@@ -820,6 +835,8 @@ export class TableRoom {
     });
     const whiteAfter = tally({ ...newWhite, wins: whiteDetail.wins, draws: whiteDetail.draws, losses: whiteDetail.losses }, scoreWhite);
     const blackAfter = tally({ ...newBlack, wins: blackDetail.wins, draws: blackDetail.draws, losses: blackDetail.losses }, 1 - scoreWhite);
+    const whiteOverallAfter = tally({ ...newWhiteOverall, wins: whiteOverall.wins, draws: whiteOverall.draws, losses: whiteOverall.losses }, scoreWhite);
+    const blackOverallAfter = tally({ ...newBlackOverall, wins: blackOverall.wins, draws: blackOverall.draws, losses: blackOverall.losses }, 1 - scoreWhite);
 
     record.whiteRatingBefore = whiteDetail.rating;
     record.whiteRatingAfter = whiteAfter.rating;
@@ -828,6 +845,10 @@ export class TableRoom {
     const ratings: RatingsPayload = {
       white: { before: Math.round(whiteDetail.rating), after: Math.round(whiteAfter.rating) },
       black: { before: Math.round(blackDetail.rating), after: Math.round(blackAfter.rating) },
+      overall: {
+        white: { before: Math.round(whiteOverall.rating), after: Math.round(whiteOverallAfter.rating) },
+        black: { before: Math.round(blackOverall.rating), after: Math.round(blackOverallAfter.rating) },
+      },
     };
     // Seat ratings follow immediately so a rematch shows fresh numbers.
     if (this.seats.white.identity?.id === record.whiteId) {
@@ -838,7 +859,10 @@ export class TableRoom {
     }
 
     try {
-      await this.store.applyGameResult(record, whiteAfter, blackAfter);
+      await this.store.applyGameResult(record, whiteAfter, blackAfter, {
+        white: whiteOverallAfter,
+        black: blackOverallAfter,
+      });
       this.persistedGameIds.add(record.id);
       return { ratings, persisted: true };
     } catch (error) {
@@ -849,7 +873,9 @@ export class TableRoom {
       // Ratings are computed but not yet stored: game_over reports them as
       // pending (null) rather than faking, and the alarm retries the write.
       this.pendingPersist = {
-        game: record, white: whiteAfter, black: blackAfter, ratings,
+        game: record, white: whiteAfter, black: blackAfter,
+        overallWhite: whiteOverallAfter, overallBlack: blackOverallAfter,
+        ratings,
         needsRatingCompute: false, nextRetryAt: Date.now() + 5_000,
       };
       return { ratings: null, persisted: false };
@@ -873,7 +899,14 @@ export class TableRoom {
       return persisted;
     }
     try {
-      await this.store.applyGameResult(pending.game, pending.white, pending.black);
+      await this.store.applyGameResult(
+        pending.game,
+        pending.white,
+        pending.black,
+        pending.overallWhite || pending.overallBlack
+          ? { white: pending.overallWhite ?? null, black: pending.overallBlack ?? null }
+          : undefined,
+      );
       this.persistedGameIds.add(pending.game.id);
       if (pending.ratings) {
         this.broadcast('ratings_updated', {
