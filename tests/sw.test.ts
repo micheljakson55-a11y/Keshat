@@ -196,7 +196,7 @@ describe('service worker precache (one online visit → offline boot)', () => {
     await harness.dispatch('install', {});
 
     expect(harness.skipWaitingCalled()).toBe(true);
-    expect(await harness.storage.keys()).toEqual(['keshat-v12']);
+    expect(await harness.storage.keys()).toEqual(['keshat-v13']);
     const paths = await cachedPaths(harness);
     expect(paths).toEqual(
       expect.arrayContaining([
@@ -286,7 +286,7 @@ describe('service worker updates and fetch strategy', () => {
     await harness.dispatch('install', {});
     await harness.dispatch('activate', {});
     expect((await harness.storage.keys()).sort()).toEqual([
-      'keshat-v12',
+      'keshat-v13',
       'someone-elses-cache',
     ]);
     expect(harness.claimCalled()).toBe(true);
@@ -349,7 +349,7 @@ describe('service worker updates and fetch strategy', () => {
       // Returning null means event.respondWith was NOT called — request goes straight to network.
       expect(await harness.fetchEvent({ url, method: 'GET' })).toBeNull();
     }
-    const cache = await harness.storage.open('keshat-v12');
+    const cache = await harness.storage.open('keshat-v13');
     const storedKeys = [...cache.store.keys()];
     expect(storedKeys.some((k) => k.startsWith('/api/'))).toBe(false);
   });
@@ -357,7 +357,7 @@ describe('service worker updates and fetch strategy', () => {
   it('activate purges legacy /api/* entries from the active cache', async () => {
     const harness = loadServiceWorker();
     serveApp(harness);
-    const cache = await harness.storage.open('keshat-v12');
+    const cache = await harness.storage.open('keshat-v13');
     await cache.put('/api/me', new Response('{"user":"alice"}', { status: 200 }));
     await cache.put('/api/tables', new Response('{"tables":[]}', { status: 200 }));
     await cache.put('/assets/keep.js', new Response('ok', { status: 200 }));

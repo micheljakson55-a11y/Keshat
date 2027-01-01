@@ -25,7 +25,44 @@ Durable Object, free public STUN). No LiveKit account, no per-minute cost.
 Honest limit: some symmetric-NAT networks block direct P2P and voice will
 fail there (chat still works) until a TURN server / LiveKit is added later.
 
-## One-time setup
+## Recommended: one-click deploy via GitHub Actions (turnkey)
+
+The workflow `.github/workflows/deploy.yml` + `scripts/ci-deploy.sh` does
+everything: tests, build, creates the D1 database if it does not exist
+(idempotent — re-runs reuse it), injects its id into `wrangler.toml`
+inside CI only, applies `db/schema.sql`, deploys the Worker, and checks
+`/api/health`. No local wrangler login needed.
+
+**Abdulrahman's exact steps (once, ~3 minutes):**
+
+1. Cloudflare dashboard → profile icon → **My Profile → API Tokens →
+   Create Token** → use template **“Edit Cloudflare Workers”** → Continue
+   → Create Token → copy the token (shown once; never paste it in chat).
+   This template covers Workers + Durable Objects + D1 on the free plan.
+2. GitHub repo `micheljakson55-a11y/Keshat` → **Settings → Secrets and
+   variables → Actions → New repository secret**, add two secrets:
+   - `CLOUDFLARE_API_TOKEN` = the token from step 1
+   - `CLOUDFLARE_ACCOUNT_ID` = Cloudflare dashboard → **Workers & Pages**
+     → right sidebar **Account ID**
+3. GitHub → **Actions** tab → **Deploy Keshat online** → **Run workflow**.
+   The run summary prints the live Worker URL + health link.
+
+After that, **every push to `main` redeploys automatically**. Until the
+secrets exist the workflow skips cleanly (green, with a notice).
+
+### Final URL decision
+
+- **Online (real tables/invites/voice): `https://keshat.<account-subdomain>.workers.dev`**
+  — one Worker serves site + `/api` same-origin, so invite links
+  `/?table=CODE` just work. This becomes the link to share.
+- `https://keshat.pages.dev` stays as the **static mirror** (bot/local
+  play) until/unless a custom domain is bought and routed to the Worker;
+  its online buttons honestly report the server is unreachable there.
+- Later option (needs a domain, his approval): route `keshat.<domain>`
+  to the Worker and retire the Pages mirror.
+
+## Manual alternative (local wrangler)
+
 
 Prereqs: Node 20+, a Cloudflare account (free), `npx wrangler login`
 (browser OAuth — Abdulrahman approves; no password in chat, ever).

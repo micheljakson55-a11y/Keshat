@@ -33,7 +33,8 @@ function makeD1FromSqlite(): D1Database {
   };
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys = ON;');
-  const schema = fs.readFileSync(path.resolve(process.cwd(), 'db/schema.sql'), 'utf8');
+  const schemaPath = new URL('../db/schema.sql', import.meta.url).pathname;
+  const schema = fs.readFileSync(schemaPath, 'utf8');
   db.exec(schema);
 
   const makeStmt = (sql: string, params: unknown[] = []): D1PreparedStatement => ({
@@ -72,7 +73,9 @@ function makeFakeEnv(): WorkerEnv {
 }
 
 function b64url(bytes: Uint8Array): string {
-  const b64 = Buffer.from(bytes).toString('base64');
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  const b64 = btoa(bin);
   return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 

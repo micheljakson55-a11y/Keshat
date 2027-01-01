@@ -116,7 +116,7 @@ main.ts verbatim — colours, navigation, transitions, spacing and their
 smaller base type included. Our merged features (WS tickets, moderation,
 takeback, voice toggle, chat keyboard-drop, hint/focus, flags) were
 verified present in that base; no breakage fixes were needed (no
-horizontal overflow 320–1280, 223/223 tests). SW keshat-v12.
+horizontal overflow 320–1280, 230/230 tests). SW keshat-v13.
 
 ## Known limitations (please verify / challenge these)
 

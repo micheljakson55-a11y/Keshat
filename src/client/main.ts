@@ -1974,7 +1974,7 @@ function promptInviteGuestName(): Promise<void> {
         </div>
         <form class="onboard-guest" id="inv-guest-form">
           <input id="inv-guest-name" type="text" maxlength="40" dir="auto" autocomplete="nickname"
-                 placeholder="${esc(L('guestNamePlaceholder'))}" autofocus>
+                 placeholder="${esc(L('guestNamePlaceholder'))}">
           <button type="submit" class="btn primary play-now">${esc(L('inviteJoinBtn'))}</button>
         </form>
       </div>`;
