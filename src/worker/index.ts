@@ -1,0 +1,661 @@
+/**
+ * كشات — Workers API entry point (Phase 2 backend).
+ *
+ * Routes (agreed contract with the client):
+ *   POST  /api/guest                 -> 201 {token, user}
+ *   GET   /api/me          (Bearer)  -> {user}
+ *   PATCH /api/me          (Bearer)  -> {user}
+ *   POST  /api/tables      (Bearer)  -> 201 {code, table}
+ *   GET   /api/tables                -> {tables:[...]}   (public lobby)
+ *   GET   /api/tables/:code          -> {table} | 404
+ *   POST  /api/quickmatch  (Bearer)  -> {code, matched, seat, table}
+ *   POST  /api/auth/google           -> {token, user, claimed} | 501
+ *   GET   /api/tables/:code/ws?token=&seat=&v=1   (WebSocket upgrade -> DO)
+ *   GET   /api/health
+ *
+ * Storage: D1 when env.DB is bound, otherwise a process-local MemoryStore
+ * (local dev / tests). Session tokens are opaque; only SHA-256 hashes are
+ * stored. CORS is same-origin only (plus an exact env.ALLOWED_ORIGIN).
+ *
+ * Rate limiting here is best-effort in-memory per isolate (guest/table
+ * creation per IP): a determined abuser across isolates can exceed it, so
+ * production should also enable Cloudflare rate-limiting rules. The DO
+ * enforces the per-table limits (chat/move/voice/frame) authoritatively.
+ */
+import { classifyTimeControl } from '../shared/index';
+import {
+  generateTableCode,
+  generateToken,
+  hashToken,
+  randomSeat,
+  sanitizeCountry,
+  sanitizeName,
+  verifyGoogleIdToken,
+} from './auth';
+import type { WorkerEnv } from './cf-types';
+import {
+  D1Store,
+  MemoryStore,
+  type SeatColor,
+  type Store,
+  type TableCategory,
+  type TableDetailRecord,
+  type TableMetaRecord,
+  type UserRecord,
+  type Visibility,
+} from './store';
+import { TableDO } from './table-do';
+
+export { TableDO };
+
+const MAX_BODY_BYTES = 16 * 1024;
+const GOOGLE_SESSION_MS = 90 * 24 * 60 * 60_000;
+
+export interface WorkerOptions {
+  /** Fixed store (tests/local). Default: D1 if bound, else memory singleton. */
+  store?: Store;
+  now?: () => number;
+  /** Injectable fetch for Google JWKS (tests). */
+  googleFetch?: typeof fetch;
+}
+
+interface RateBucket {
+  times: number[];
+}
+
+export function createWorker(opts: WorkerOptions = {}) {
+  const nowFn = opts.now ?? (() => Date.now());
+  const memoryStore = new MemoryStore();
+  const rateBuckets = new Map<string, RateBucket>();
+
+  function storeFor(env: WorkerEnv): Store {
+    if (opts.store) return opts.store;
+    return env.DB ? new D1Store(env.DB) : memoryStore;
+  }
+
+  function rateLimited(key: string, now: number, windowMs: number, max: number): number {
+    let bucket = rateBuckets.get(key);
+    if (!bucket) {
+      bucket = { times: [] };
+      rateBuckets.set(key, bucket);
+    }
+    if (rateBuckets.size > 5000) {
+      for (const [k, b] of rateBuckets) {
+        if (!b.times.length || b.times[b.times.length - 1]! <= now - 3_600_000) {
+          rateBuckets.delete(k);
+        }
+      }
+    }
+    while (bucket.times.length && bucket.times[0]! <= now - windowMs) bucket.times.shift();
+    if (bucket.times.length >= max) return Math.max(1, bucket.times[0]! + windowMs - now);
+    bucket.times.push(now);
+    return 0;
+  }
+
+  function clientIp(request: Request): string {
+    return (
+      request.headers.get('cf-connecting-ip') ??
+      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ??
+      'unknown'
+    );
+  }
+
+  function allowedOrigin(request: Request, env: WorkerEnv): string | null {
+    const origin = request.headers.get('Origin');
+    if (!origin) return null;
+    if (env.ALLOWED_ORIGIN && origin === env.ALLOWED_ORIGIN) return origin;
+    try {
+      if (new URL(origin).host === new URL(request.url).host) return origin;
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  function json(
+    request: Request,
+    env: WorkerEnv,
+    body: unknown,
+    status = 200,
+  ): Response {
+    const headers: Record<string, string> = {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    };
+    const origin = allowedOrigin(request, env);
+    if (origin) {
+      headers['access-control-allow-origin'] = origin;
+      headers['vary'] = 'Origin';
+    }
+    return new Response(JSON.stringify(body), { status, headers });
+  }
+
+  function error(
+    request: Request,
+    env: WorkerEnv,
+    status: number,
+    code: string,
+    extra?: Record<string, unknown>,
+  ): Response {
+    return json(request, env, { error: code, ...(extra ?? {}) }, status);
+  }
+
+  async function readBody(
+    request: Request,
+  ): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; status: number; code: string }> {
+    const text = await request.text();
+    if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+      return { ok: false, status: 413, code: 'body_too_large' };
+    }
+    if (!text.trim()) return { ok: true, body: {} };
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, status: 400, code: 'invalid_body' };
+      }
+      return { ok: true, body: parsed as Record<string, unknown> };
+    } catch {
+      return { ok: false, status: 400, code: 'invalid_json' };
+    }
+  }
+
+  async function publicUser(store: Store, user: UserRecord): Promise<Record<string, unknown>> {
+    const ratings = await store.getRatings(user.id);
+    return {
+      id: user.id,
+      name: user.name,
+      country: user.country,
+      isGuest: user.isGuest,
+      avatarUrl: user.avatarUrl,
+      ratings: {
+        bullet: Math.round(ratings.bullet.rating),
+        blitz: Math.round(ratings.blitz.rating),
+        rapid: Math.round(ratings.rapid.rating),
+        classical: Math.round(ratings.classical.rating),
+      },
+    };
+  }
+
+  function bearerToken(request: Request): string | null {
+    const header = request.headers.get('Authorization');
+    if (!header) return null;
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+    return match ? match[1]!.trim() : null;
+  }
+
+  async function authUser(
+    store: Store,
+    request: Request,
+    now: number,
+  ): Promise<UserRecord | null> {
+    const token = bearerToken(request);
+    if (!token) return null;
+    return store.getUserByTokenHash(await hashToken(token), now);
+  }
+
+  async function issueToken(
+    store: Store,
+    userId: string,
+    kind: 'guest' | 'refresh',
+    now: number,
+  ): Promise<string> {
+    const token = generateToken();
+    await store.createSession(
+      userId,
+      kind,
+      await hashToken(token),
+      kind === 'refresh' ? now + GOOGLE_SESSION_MS : null,
+    );
+    return token;
+  }
+
+  function tableShape(detail: TableDetailRecord): Record<string, unknown> {
+    return {
+      code: detail.code,
+      state: detail.state,
+      rated: detail.rated,
+      visibility: detail.visibility,
+      timeControl: {
+        initialMs: detail.initialMs,
+        incrementMs: detail.incrementMs,
+        category: detail.category,
+      },
+      host: detail.host
+        ? {
+            id: detail.host.id,
+            name: detail.host.name,
+            country: detail.host.country,
+            rating: detail.host.rating,
+            isGuest: detail.host.isGuest,
+          }
+        : null,
+      seats: { white: detail.whiteId !== null, black: detail.blackId !== null },
+      spectators: detail.spectators,
+      createdAt: detail.createdAt,
+    };
+  }
+
+  type TimeControlInput =
+    | { ok: true; initialMs: number | null; incrementMs: number; category: TableCategory }
+    | { ok: false; code: string };
+
+  function validateTimeControl(
+    body: Record<string, unknown>,
+    rated: boolean,
+    requireTimed: boolean,
+  ): TimeControlInput {
+    const initialMs = body['initialMs'];
+    const incrementMs = body['incrementMs'] ?? 0;
+    if (
+      typeof incrementMs !== 'number' ||
+      !Number.isInteger(incrementMs) ||
+      incrementMs < 0 ||
+      incrementMs > 60_000
+    ) {
+      return { ok: false, code: 'invalid_increment' };
+    }
+    if (initialMs === null || initialMs === undefined) {
+      if (requireTimed) return { ok: false, code: 'invalid_time_control' };
+      if (rated) return { ok: false, code: 'rated_requires_timed' };
+      return { ok: true, initialMs: null, incrementMs: 0, category: 'casual' };
+    }
+    if (
+      typeof initialMs !== 'number' ||
+      !Number.isInteger(initialMs) ||
+      initialMs < 60_000 ||
+      initialMs > 3_600_000
+    ) {
+      return { ok: false, code: 'invalid_time_control' };
+    }
+    return {
+      ok: true,
+      initialMs,
+      incrementMs,
+      category: classifyTimeControl(initialMs, incrementMs),
+    };
+  }
+
+  async function createTableRecord(
+    store: Store,
+    creator: UserRecord,
+    input: {
+      initialMs: number | null;
+      incrementMs: number;
+      category: TableCategory;
+      rated: boolean;
+      visibility: Visibility;
+      seat: SeatColor;
+      isQuick: boolean;
+    },
+    now: number,
+  ): Promise<TableMetaRecord | null> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const meta: TableMetaRecord = {
+        code: generateTableCode(6),
+        creatorId: creator.id,
+        hostSeat: input.seat,
+        visibility: input.visibility,
+        state: 'waiting',
+        rated: input.rated,
+        initialMs: input.initialMs,
+        incrementMs: input.incrementMs,
+        category: input.category,
+        isQuick: input.isQuick,
+        whiteId: input.seat === 'white' ? creator.id : null,
+        blackId: input.seat === 'black' ? creator.id : null,
+        spectators: 0,
+        createdAt: now,
+        closedAt: null,
+      };
+      if (await store.createTable(meta)) return meta;
+    }
+    return null;
+  }
+
+  async function handleFetch(request: Request, env: WorkerEnv): Promise<Response> {
+    const url = new URL(request.url);
+    const { pathname } = url;
+    const method = request.method.toUpperCase();
+    const now = nowFn();
+    const store = storeFor(env);
+
+    if (method === 'OPTIONS' && pathname.startsWith('/api/')) {
+      const origin = allowedOrigin(request, env);
+      if (!origin) return new Response(null, { status: 403 });
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'access-control-allow-origin': origin,
+          'access-control-allow-methods': 'GET, POST, PATCH, OPTIONS',
+          'access-control-allow-headers': 'Authorization, Content-Type',
+          'access-control-max-age': '86400',
+          vary: 'Origin',
+        },
+      });
+    }
+
+    try {
+      /* ---------------- health ---------------- */
+      if (pathname === '/api/health' && method === 'GET') {
+        return json(request, env, { ok: true, service: 'keshat', phase: 2, time: now });
+      }
+
+      /* ---------------- guest ---------------- */
+      if (pathname === '/api/guest' && method === 'POST') {
+        const retryAfterMs = rateLimited(`guest:${clientIp(request)}`, now, 3_600_000, 60);
+        if (retryAfterMs > 0) return error(request, env, 429, 'rate_limited', { retryAfterMs });
+        const parsed = await readBody(request);
+        if (!parsed.ok) return error(request, env, parsed.status, parsed.code);
+        let name: string | null = null;
+        if (parsed.body['name'] !== undefined) {
+          name = sanitizeName(parsed.body['name']);
+          if (!name) return error(request, env, 400, 'invalid_name');
+        }
+        const country = sanitizeCountry(parsed.body['country']);
+        if (!country.ok) return error(request, env, 400, 'invalid_country');
+        const user: UserRecord = {
+          id: crypto.randomUUID(),
+          name: name ?? `ضيف ${generateTableCode(4)}`,
+          country: country.country,
+          isGuest: true,
+          email: null,
+          googleSub: null,
+          avatarUrl: null,
+          createdAt: now,
+        };
+        await store.createUser(user);
+        const token = await issueToken(store, user.id, 'guest', now);
+        return json(request, env, { token, user: await publicUser(store, user) }, 201);
+      }
+
+      /* ---------------- google auth ---------------- */
+      if (pathname === '/api/auth/google' && method === 'POST') {
+        if (!env.GOOGLE_CLIENT_ID) {
+          return error(request, env, 501, 'google_not_configured');
+        }
+        const retryAfterMs = rateLimited(`google:${clientIp(request)}`, now, 600_000, 30);
+        if (retryAfterMs > 0) return error(request, env, 429, 'rate_limited', { retryAfterMs });
+        const parsed = await readBody(request);
+        if (!parsed.ok) return error(request, env, parsed.status, parsed.code);
+        const credential = parsed.body['credential'];
+        if (typeof credential !== 'string' || !credential) {
+          return error(request, env, 400, 'missing_credential');
+        }
+        // Optional guest Bearer: claim that guest row in place (below).
+        let guestUser: UserRecord | null = null;
+        if (bearerToken(request)) {
+          guestUser = await authUser(store, request, now);
+          if (!guestUser) return error(request, env, 401, 'unauthorized');
+        }
+        const profile = await verifyGoogleIdToken(
+          credential,
+          env.GOOGLE_CLIENT_ID,
+          opts.googleFetch ?? globalThis.fetch,
+          now,
+        );
+        if (!profile) return error(request, env, 401, 'invalid_google_token');
+
+        const googleName = sanitizeName(profile.name) ?? 'لاعب';
+        let user = await store.getUserByGoogleSub(profile.sub);
+        let claimed = false;
+        try {
+        if (!user && guestUser?.isGuest) {
+          // Claim in place: same id, ratings and history survive; the guest
+          // token keeps working as a session for the upgraded account.
+          user = await store.claimGuest(guestUser.id, {
+            googleSub: profile.sub,
+            email: profile.email,
+            name: googleName,
+            avatarUrl: profile.picture,
+          });
+          claimed = user !== null;
+        }
+        if (!user) {
+          // Either no guest token, or this Google account already exists as
+          // a separate user (handled above). Merge limitation: if a guest
+          // with history signs into an EXISTING Google account, the guest
+          // row is left untouched and the existing account is returned —
+          // histories are not merged in Phase 2.
+          user = {
+            id: crypto.randomUUID(),
+            name: googleName,
+            country: null,
+            isGuest: false,
+            email: profile.email,
+            googleSub: profile.sub,
+            avatarUrl: profile.picture,
+            createdAt: now,
+          };
+          await store.createUser(user);
+        }
+        } catch (caught) {
+          if (caught instanceof Error && /unique|constraint/i.test(caught.message)) {
+            return error(request, env, 409, 'email_in_use');
+          }
+          throw caught;
+        }
+        const token = await issueToken(store, user.id, 'refresh', now);
+        return json(request, env, { token, user: await publicUser(store, user), claimed });
+      }
+
+      /* ---------------- me ---------------- */
+      if (pathname === '/api/me' && (method === 'GET' || method === 'PATCH')) {
+        const user = await authUser(store, request, now);
+        if (!user) return error(request, env, 401, 'unauthorized');
+        if (method === 'GET') {
+          return json(request, env, { user: await publicUser(store, user) });
+        }
+        const parsed = await readBody(request);
+        if (!parsed.ok) return error(request, env, parsed.status, parsed.code);
+        const patch: { name?: string; country?: string | null } = {};
+        if (parsed.body['name'] !== undefined) {
+          const name = sanitizeName(parsed.body['name']);
+          if (!name) return error(request, env, 400, 'invalid_name');
+          patch.name = name;
+        }
+        if (parsed.body['country'] !== undefined) {
+          const country = sanitizeCountry(parsed.body['country']);
+          if (!country.ok) return error(request, env, 400, 'invalid_country');
+          patch.country = country.country;
+        }
+        const updated = (await store.updateUserProfile(user.id, patch)) ?? user;
+        return json(request, env, { user: await publicUser(store, updated) });
+      }
+
+      /* ---------------- tables: create / lobby ---------------- */
+      if (pathname === '/api/tables' && method === 'POST') {
+        const user = await authUser(store, request, now);
+        if (!user) return error(request, env, 401, 'unauthorized');
+        const retryAfterMs = rateLimited(`table:${clientIp(request)}`, now, 600_000, 60);
+        if (retryAfterMs > 0) return error(request, env, 429, 'rate_limited', { retryAfterMs });
+        const parsed = await readBody(request);
+        if (!parsed.ok) return error(request, env, parsed.status, parsed.code);
+        const body = parsed.body;
+        const rated = body['rated'] === undefined ? true : body['rated'];
+        const visibility = body['visibility'] === undefined ? 'private' : body['visibility'];
+        const seatInput = body['seat'] === undefined ? 'random' : body['seat'];
+        if (typeof rated !== 'boolean') return error(request, env, 400, 'invalid_rated');
+        if (visibility !== 'public' && visibility !== 'private') {
+          return error(request, env, 400, 'invalid_visibility');
+        }
+        if (seatInput !== 'white' && seatInput !== 'black' && seatInput !== 'random') {
+          return error(request, env, 400, 'invalid_seat');
+        }
+        const tc = validateTimeControl(body, rated, false);
+        if (!tc.ok) return error(request, env, 400, tc.code);
+        const seat: SeatColor = seatInput === 'random' ? randomSeat() : seatInput;
+        const meta = await createTableRecord(
+          store,
+          user,
+          { ...tc, rated, visibility, seat, isQuick: false },
+          now,
+        );
+        if (!meta) return error(request, env, 500, 'code_generation_failed');
+        const detail = await store.getTableDetail(meta.code);
+        return json(
+          request,
+          env,
+          { code: meta.code, table: { ...tableShape(detail!), seat } },
+          201,
+        );
+      }
+
+      if (pathname === '/api/tables' && method === 'GET') {
+        const tables = await store.listPublicTables(100);
+        return json(request, env, { tables: tables.map(tableShape) });
+      }
+
+      /* ---------------- quickmatch ---------------- */
+      if (pathname === '/api/quickmatch' && method === 'POST') {
+        const user = await authUser(store, request, now);
+        if (!user) return error(request, env, 401, 'unauthorized');
+        const retryAfterMs = rateLimited(`quick:${clientIp(request)}`, now, 600_000, 120);
+        if (retryAfterMs > 0) return error(request, env, 429, 'rate_limited', { retryAfterMs });
+        const parsed = await readBody(request);
+        if (!parsed.ok) return error(request, env, parsed.status, parsed.code);
+        const rated = parsed.body['rated'] === undefined ? true : parsed.body['rated'];
+        if (typeof rated !== 'boolean') return error(request, env, 400, 'invalid_rated');
+        const tc = validateTimeControl(parsed.body, rated, true);
+        if (!tc.ok || tc.initialMs === null) return error(request, env, 400, 'invalid_time_control');
+
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const candidate = await store.findQuickMatch({
+            initialMs: tc.initialMs,
+            incrementMs: tc.incrementMs,
+            rated,
+            excludeUserId: user.id,
+            // A host who queued >10min ago has probably wandered off;
+            // matching into their empty table would strand the claimer.
+            createdAfter: now - 10 * 60_000,
+          });
+          if (!candidate) break;
+          const opposite: SeatColor = candidate.hostSeat === 'white' ? 'black' : 'white';
+          const seat: SeatColor =
+            (opposite === 'white' ? candidate.whiteId : candidate.blackId) === null
+              ? opposite
+              : candidate.whiteId === null
+                ? 'white'
+                : 'black';
+          if (await store.claimTableSeat(candidate.code, user.id, seat)) {
+            const detail = await store.getTableDetail(candidate.code);
+            return json(request, env, {
+              code: candidate.code,
+              matched: true,
+              seat,
+              table: tableShape(detail!),
+            });
+          }
+          // Lost the claim race; try the next oldest candidate.
+        }
+
+        const seat = randomSeat();
+        const meta = await createTableRecord(
+          store,
+          user,
+          { ...tc, rated, visibility: 'public', seat, isQuick: true },
+          now,
+        );
+        if (!meta) return error(request, env, 500, 'code_generation_failed');
+        const detail = await store.getTableDetail(meta.code);
+        return json(request, env, {
+          code: meta.code,
+          matched: false,
+          seat,
+          table: tableShape(detail!),
+        });
+      }
+
+      /* ---------------- table detail / websocket ---------------- */
+      const tableMatch = /^\/api\/tables\/([A-Za-z0-9-]+)(\/ws)?$/.exec(pathname);
+      if (tableMatch) {
+        const code = tableMatch[1]!.toUpperCase();
+        const isWs = tableMatch[2] === '/ws';
+
+        if (!isWs && method === 'GET') {
+          const detail = await store.getTableDetail(code);
+          if (!detail) return error(request, env, 404, 'table_not_found');
+          return json(request, env, { table: tableShape(detail) });
+        }
+
+        if (isWs && method === 'GET') {
+          if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+            return error(request, env, 426, 'expected_websocket_upgrade');
+          }
+          const version = url.searchParams.get('v');
+          if (version !== null && version !== '1') {
+            return error(request, env, 400, 'unsupported_version');
+          }
+          const seatParam = url.searchParams.get('seat') ?? 'spectator';
+          if (seatParam !== 'white' && seatParam !== 'black' && seatParam !== 'spectator') {
+            return error(request, env, 400, 'invalid_seat');
+          }
+          const roomMeta = await store.getRoomMeta(code);
+          if (!roomMeta) return error(request, env, 404, 'table_not_found');
+          if (roomMeta.state === 'closed') return error(request, env, 410, 'table_closed');
+
+          const token = url.searchParams.get('token') ?? bearerToken(request);
+          let user: UserRecord | null = null;
+          if (token) {
+            user = await store.getUserByTokenHash(await hashToken(token), now);
+            if (!user) return error(request, env, 401, 'unauthorized');
+          }
+          if (!user && seatParam !== 'spectator') {
+            return error(request, env, 401, 'unauthorized');
+          }
+          if (!user && roomMeta.visibility !== 'public') {
+            return error(request, env, 403, 'unauthorized');
+          }
+          if (!env.TABLE_DO) {
+            return error(request, env, 501, 'table_do_not_configured');
+          }
+
+          let rating = 1500;
+          if (user) {
+            const ratings = await store.getRatings(user.id);
+            const category = roomMeta.category === 'casual' ? 'blitz' : roomMeta.category;
+            rating = Math.round(ratings[category].rating);
+          }
+
+          const headers = new Headers(request.headers);
+          headers.delete('Authorization');
+          headers.delete('Cookie');
+          headers.set('X-Keshat-Table-Code', code);
+          headers.set(
+            'X-Keshat-Table-Meta',
+            encodeURIComponent(JSON.stringify(roomMeta)),
+          );
+          headers.set('X-Keshat-User-Id', user?.id ?? `anon:${crypto.randomUUID()}`);
+          headers.set('X-Keshat-User-Name', encodeURIComponent(user?.name ?? 'مشاهد'));
+          headers.set('X-Keshat-User-Country', user?.country ?? '');
+          headers.set('X-Keshat-User-Rating', String(rating));
+          headers.set('X-Keshat-Is-Guest', user ? (user.isGuest ? '1' : '0') : '1');
+          headers.set('X-Keshat-Authenticated', user ? '1' : '0');
+          headers.set('X-Keshat-Seat', seatParam);
+          const lastSeenSeq = url.searchParams.get('lastSeenSeq');
+          if (lastSeenSeq && /^\d+$/.test(lastSeenSeq)) {
+            headers.set('X-Keshat-Last-Seen-Seq', lastSeenSeq);
+          }
+          const forwarded = new Request(request.url, { method: 'GET', headers });
+          const stub = env.TABLE_DO.get(env.TABLE_DO.idFromName(code));
+          return stub.fetch(forwarded);
+        }
+      }
+
+      if (pathname.startsWith('/api/')) {
+        return error(request, env, 404, 'not_found');
+      }
+      // Non-API: static PWA via Workers Static Assets (one-origin deploy,
+      // see wrangler.toml + docs/DEPLOY.md). Without the binding (tests,
+      // API-only dev) this is an honest 404.
+      if (env.ASSETS) return env.ASSETS.fetch(request);
+      return error(request, env, 404, 'not_found');
+    } catch (caught) {
+      console.error('keshat worker error', caught);
+      return error(request, env, 500, 'server_error');
+    }
+  }
+
+  return { fetch: handleFetch };
+}
+
+export default createWorker();

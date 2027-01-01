@@ -1,0 +1,32 @@
+# Dependencies & build output
+node_modules/
+dist/
+.vite/
+
+# Cloudflare / Wrangler (Phase 2+)
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+
+# Secrets — never commit (see docs/architecture.md §Security)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs & OS/editor noise
+*.log
+npm-debug.log*
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Test / coverage output
+coverage/
+
+# Local QA + deploy bundles — not source
+qa/
+keshat-dist.zip

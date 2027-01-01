@@ -1,0 +1,56 @@
+# كشات Keshat — Cloudflare deploy config (free plan).
+#
+# Topology: ONE Worker serves everything on one origin —
+#   /api/*        -> Workers API + Table Durable Objects (src/worker)
+#   everything else -> static PWA assets from dist/ (Workers Static Assets)
+# Same origin means no CORS pain, WebSockets just work, and the invite
+# link https://<host>/?table=CODE lands on the app that talks to /api.
+# (Cloudflare Pages alone cannot host Durable Objects; a separate
+# Pages + Worker split would need a custom domain for /api routing.)
+#
+# Before first deploy (see docs/DEPLOY.md):
+#   1. npm run build
+#   2. npx wrangler d1 create keshat-db        -> paste database_id below
+#   3. npx wrangler d1 execute keshat-db --remote --file=db/schema.sql
+#   4. npx wrangler deploy
+# Nothing here contains secrets. GOOGLE_CLIENT_ID is a public identifier,
+# set via [vars] or dashboard; never commit real secret values.
+
+name = "keshat"
+main = "src/worker/index.ts"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+# Static PWA (Vite build output). API routes run the Worker first.
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+not_found_handling = "single-page-application"
+
+# One Durable Object per majlis table.
+[[durable_objects.bindings]]
+name = "TABLE_DO"
+class_name = "TableDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TableDO"]
+
+# D1: users / ratings / games / tables_meta / sessions (db/schema.sql).
+[[d1_databases]]
+binding = "DB"
+database_name = "keshat-db"
+database_id = "REPLACE_WITH_ID_FROM_WRANGLER_D1_CREATE"
+
+[vars]
+# Public Google OAuth client id for one-tap sign-in. Empty = Google sign-in
+# honestly disabled (endpoint returns google_not_configured); guest play is
+# full play regardless. Abdulrahman creates the client and fills this in —
+# see docs/DEPLOY.md. ID-token verification needs no client secret.
+GOOGLE_CLIENT_ID = ""
+# Optional: extra allowed Origin for API CORS (leave empty for same-origin).
+ALLOWED_ORIGIN = ""
+
+[observability]
+enabled = true

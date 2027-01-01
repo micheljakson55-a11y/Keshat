@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0e4d39"/>
+      <stop offset="1" stop-color="#06231a"/>
+    </linearGradient>
+    <linearGradient id="brass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f0d48a"/>
+      <stop offset="1" stop-color="#b98c2e"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)"/>
+  <rect x="26" y="26" width="460" height="460" rx="76" fill="none" stroke="url(#brass)" stroke-width="10"/>
+  <!-- checker hint, bottom corners -->
+  <g opacity="0.28" fill="#f5eeda">
+    <rect x="58" y="394" width="40" height="40"/>
+    <rect x="138" y="394" width="40" height="40"/>
+    <rect x="98" y="434" width="40" height="40"/>
+    <rect x="334" y="394" width="40" height="40"/>
+    <rect x="414" y="394" width="40" height="40"/>
+    <rect x="374" y="434" width="40" height="40"/>
+  </g>
+  <!-- knight (drawn simply) -->
+  <path fill="url(#brass)" stroke="#5c430f" stroke-width="7" stroke-linejoin="round" d="
+    M 176 404
+    L 176 356
+    C 176 330 196 314 214 296
+    C 196 282 188 258 196 232
+    L 172 190
+    C 164 174 178 156 196 162
+    L 238 176
+    C 252 140 282 112 322 104
+    L 330 140
+    C 356 158 368 190 364 226
+    L 356 300
+    C 354 326 344 342 336 356
+    L 336 404
+    Z"/>
+  <circle cx="298" cy="186" r="11" fill="#06231a"/>
+  <path d="M 210 258 C 238 246 268 248 292 264" fill="none" stroke="#5c430f" stroke-width="8" stroke-linecap="round"/>
+  <rect x="152" y="404" width="208" height="26" rx="10" fill="url(#brass)" stroke="#5c430f" stroke-width="6"/>
+</svg>

@@ -1,0 +1,140 @@
+# Review guide — كشات Keshat
+
+You are reviewing **Keshat**, an Arabic-first social chess PWA.
+Live (static build): https://keshat.pages.dev
+
+كشات = كش (check) + كشتة (a gathering with friends). The idea: chess for
+Arabic speakers that feels like sitting at a majlis table with friends —
+voice + text chat, invite links, ratings — instead of a lonely board.
+Arabic RTL is the primary interface; English is the second language.
+
+## What exists today
+
+- **Home page first** (not straight into a game): player chip (name, flag,
+  التصنيف rating), previous games, stats, bottom navigation
+  (الرئيسية · العب · الطاولات · الإعدادات). One clear play section.
+- **Guest-first access contract:** guests get FULL play, chat and voice.
+  Sign-in only saves progress (rating, history, name, settings) and never
+  gates anything. Invite link `/?table=CODE` lands a friend straight at
+  the table.
+- **Game screen:** edge-to-edge board (Andalus wooden-style default),
+  original piece artwork (classic Staunton-inspired shapes drawn in-repo;
+  default king/bishop have **no cross** — a standing product rule),
+  player rows with flag + Arabic التصنيف, captured pieces/material, big
+  clocks, move strip, animations.
+- **Takeback (تراجع)** instead of a draw button: press it and the opponent
+  is asked «هل تسمح لخصمك أن يتراجع عن النقلة؟» — consent rewinds the
+  move (1 ply or a full round) with both clocks restored; refusal rejects.
+  Draw offers live in the ⋯ menu.
+- **Voice:** one centre button, press = on, press again = mute, in place
+  (never navigates). Online it is 1v1 WebRTC peer-to-peer audio with
+  signaling relayed through the table server.
+- **Chat:** full-height, quick phrases above a sticky input; after sending
+  on touch devices the keyboard dismisses itself.
+- **Modes:** online quickmatch/tables, vs built-in bot (~800/1300/1800),
+  local two-player. Time controls 1+0 … 10+5 and no-clock.
+- **Ratings:** Glicko-2 internally, displayed as Elo/«التصنيف», per
+  time-control category.
+- **Design:** charcoal layered surfaces with warm copper accents and a
+  soft sage-green primary; large, high-contrast type (the owner has weak
+  eyesight — accessibility is a real requirement, not a nicety).
+
+## Honest status
+
+- The **static PWA is live** at keshat.pages.dev (play vs bot / local).
+- The **online backend is built and tested locally but NOT deployed**:
+  one Cloudflare Worker serving the PWA + `/api/*` + one Durable Object
+  per table + D1 (SQLite). Server-authoritative moves/clocks, invite
+  codes, quickmatch, chat, reconnect/resync, takeback protocol, ratings
+  persisted at game end. Deploy runbook: `docs/DEPLOY.md`.
+- **Google one-tap sign-in** is implemented (JWKS/RS256 ID-token
+  verification, guest claimed in place) behind `GOOGLE_CLIENT_ID`.
+  Unset, it honestly returns `google_not_configured` — never faked.
+  Only the public Client ID is needed; no secret.
+- Free-tier constraint throughout: zero spend until measured scale
+  triggers (see README capacity math).
+
+## Architecture map
+
+```
+index.html            PWA entry (Arabic RTL boot screen)
+public/               manifest.webmanifest, sw.js (service worker), icons
+src/client/           PWA UI (vanilla TS, no framework)
+  main.ts             app shell, sections, board, game UI (large file)
+  online.ts           online client: guest identity, tables, WebSocket
+  voice.ts            WebRTC peer voice + mute/speaking state
+  pieces.ts           original SVG piece sets
+  i18n.ts             Arabic-first strings + English
+  profile.ts          local guest profile/history store
+  bot.ts, openings.ts, sound.ts, countries.ts, brand.ts
+src/shared/           chess core shared by client AND server
+  game.ts             authoritative state machine on chess.js
+  clock.ts, rating.ts (Glicko-2), types.ts
+src/worker/           Cloudflare Worker backend (not yet deployed)
+  index.ts            /api/* routes, auth, quickmatch, lobby
+  table-core.ts       transport-agnostic table room logic
+  table-do.ts         Durable Object wrapper (hibernation, alarms)
+  store.ts            D1 store + in-memory store for tests
+  auth.ts             tokens (SHA-256 at rest), Google verification
+db/schema.sql         D1/SQLite schema
+tests/                vitest suites (core, online, takeback, SW, edges)
+docs/                 protocol.md (wire format), architecture.md,
+                      DEPLOY.md, LICENSES.md, INSPIRATION-AND-SOURCES.md
+wrangler.toml         Worker + DO + D1 + static assets config (no secrets)
+```
+
+## Run it
+
+Requires Node.js (developed on Node 24).
+
+```bash
+npm install
+npm test           # vitest — full suite
+npm run typecheck  # tsc --noEmit (strict)
+npm run dev        # Vite dev server (client; online needs the Worker)
+npm run build      # typecheck + production build into dist/
+```
+
+Note: PNG PWA icons (`public/icons/icon-*.png`) are binary assets; if your
+copy of the repo lacks them, regenerate from `public/icons/icon.svg` at
+192×192, 512×512, and a maskable 512×512.
+
+## Known limitations (please verify / challenge these)
+
+- Online backend undeployed; two-real-device voice, carrier-NAT behaviour
+  (STUN-only P2P can fail on symmetric NAT — no TURN yet), and install
+  prompts are unverified on real devices.
+- Guest identity lives in browser storage; clearing it loses the guest
+  account until Google sign-in claims it. Guest + existing Google
+  histories are not merged.
+- Per-IP rate limits are per-isolate best-effort. Draw re-offer cooldown
+  is not enforced. Spectator voice is not implemented (chat only).
+- `src/client/main.ts` is large and framework-free; state management is
+  hand-rolled. The hint/eval is a small built-in estimator, honestly
+  labelled — no Stockfish yet.
+- Previous-games history stores summaries, not PGNs, so tap-to-review is
+  limited. Server history joins once the backend deploys.
+
+## What we want from your review
+
+Concrete, file-and-line findings, prioritised by severity. Especially:
+
+1. **Correctness** — chess rules/clock races (flag-fall vs move arrival),
+   takeback rewind + clock restore, reconnect/resync, rating math,
+   corrupt-state handling.
+2. **Security** — auth/token handling, WebSocket validation, rate limits,
+   chat abuse, anything client-trusted that shouldn't be.
+3. **Mobile UX** — layout stability across phone widths (320–430px),
+   no horizontal overflow/shift, touch targets, keyboard behaviour,
+   transitions, PWA install/offline behaviour.
+4. **Performance** — bundle size, render/animation cost, service-worker
+   caching correctness, free-tier request budget.
+5. **Accessibility** — large clear high-contrast text, weak-eyesight
+   usability, focus states, reduced motion, screen-reader basics.
+6. **Arabic RTL** — bidi correctness (names, numbers, SAN moves), Arabic
+   copy quality, Arabic-Indic numerals, flag/name rendering.
+
+Constraints to respect in suggestions: zero-spend/free tiers, guest-first
+(no sign-in walls), original artwork only (never copy Chess.com/Lichess
+assets), no cross on the default king/bishop, honest placeholders
+(nothing fake presented as working).

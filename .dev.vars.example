@@ -1,0 +1,5 @@
+# Copy to .dev.vars for local `wrangler dev`. NO real secrets in git.
+# Google one-tap: public client id only (ID-token verification needs no
+# client secret). Leave empty to keep Google sign-in honestly disabled.
+GOOGLE_CLIENT_ID=
+ALLOWED_ORIGIN=

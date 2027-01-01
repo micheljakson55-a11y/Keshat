@@ -1,0 +1,3532 @@
+import { Chess, type Color, type Move, type PieceSymbol, type Square } from 'chess.js';
+import './styles.css';
+import { t, list, type Lang, type StringKey } from './i18n';
+import { BRAND } from './brand';
+import { chooseBotMove, botAdvantage, bestMove, evaluateFen, BOT_RATINGS, type BotLevel } from './bot';
+import { pieceSvg, PIECE_SETS, isPieceSetId, type PieceSetId } from './pieces';
+import { openingFor } from './openings';
+import {
+  LocalProfileStore, categoryFor,
+  type Profile, type ProfileStore, type GameResult,
+} from './profile';
+import { playSound, setSoundEnabled } from './sound';
+import { flagHtml, hydrateFlags, pickerCountries, isCountryCode } from './countries';
+import {
+  TableConnection, ensureGuest, listTables, createTable, getTable, quickMatch,
+  inviteUrl, inviteShareText, whatsappShareUrl, syncProfileIfGuest, storedUser,
+  OnlineError,
+  type Seat, type SeatColor, type TableSummary, type TableInfo, type OnlineGame,
+  type OnlineChatEntry, type OnlinePlayer, type ConnectionStatus,
+} from './online';
+import { VoiceCall, type VoiceSignal, type VoiceState, type VoiceFailure } from './voice';
+
+/* NOTE: uses chess.js directly for rendering/move generation. Online,
+   the server (src/shared core in the table Durable Object) is the only
+   authority: we render its GameState and send moves to it. Bot/local
+   play is entirely local and unchanged when not online. */
+
+type BoardStyle = 'majlis' | 'desert' | 'andalus';
+type Mode = 'bot' | 'local' | 'online';
+type LocalMode = 'bot' | 'local';
+type ColorChoice = 'w' | 'b' | 'random';
+type Tab = 'home' | 'play' | 'tables' | 'settings' | 'game' | 'chat';
+
+interface TcPreset { minutes: number | null; increment: number }
+const TC_PRESETS: TcPreset[] = [
+  { minutes: 1, increment: 0 },
+  { minutes: 3, increment: 0 },
+  { minutes: 3, increment: 2 },
+  { minutes: 5, increment: 0 },
+  { minutes: 5, increment: 3 },
+  { minutes: 10, increment: 0 },
+  { minutes: 10, increment: 5 },
+  { minutes: null, increment: 0 },
+];
+
+const PIECE_VALUES: Record<PieceSymbol, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+const AVATARS = ['♞', '♜', '♝', '♛', '♚', '♟'];
+const AVATAR_PIECE: Record<string, PieceSymbol> = {
+  '♞': 'n', '♜': 'r', '♝': 'b', '♛': 'q', '♚': 'k', '♟': 'p',
+};
+
+interface Settings {
+  /** settings schema version; v2 = Andalus default board migration */
+  v: number;
+  lang: Lang;
+  style: BoardStyle;
+  pieceSet: PieceSetId;
+  coordinates: boolean;
+  hint: boolean;
+  focus: boolean;
+  evalBar: boolean;
+  sound: boolean;
+  mode: LocalMode;
+  level: BotLevel;
+  colorChoice: ColorChoice;
+  tcIndex: number;
+}
+const SETTINGS_KEY = 'majlis-chess-settings-v1';
+/** localStorage key holding just the piece-set id (majlis|andalus|desert|minimal). */
+const PIECES_KEY = 'majlis-chess-pieces';
+const settings: Settings = loadSettings();
+
+function loadSettings(): Settings {
+  const base: Settings = {
+    v: 2,
+    lang: 'ar', style: 'andalus', pieceSet: 'majlis', coordinates: true, hint: true, focus: false,
+    evalBar: false, sound: true, mode: 'bot',
+    level: 'medium', colorChoice: 'w', tcIndex: 3,
+  };
+  let merged = base;
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (raw) {
+      const saved = JSON.parse(raw) as Partial<Settings>;
+      merged = { ...base, ...saved };
+      // v2 migration (2027-01-01): Andalus becomes the default board for
+      // everyone once. Profile/ratings live under separate keys, untouched.
+      // The user can switch back in settings; that choice then persists.
+      if (saved.v !== 2) {
+        merged.style = 'andalus';
+        merged.v = 2;
+        try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(merged)); } catch { /* ignore */ }
+      }
+    }
+    // Dedicated piece-set key (also written by the picker) wins over settings.
+    const piecesKey = localStorage.getItem(PIECES_KEY);
+    if (isPieceSetId(piecesKey)) merged.pieceSet = piecesKey;
+  } catch { /* keep defaults */ }
+  if (!isPieceSetId(merged.pieceSet)) merged.pieceSet = 'majlis';
+  // URL overrides (QA screenshots / shared links): ?pieces= ?style= ?coords= ?eval= ?lang=
+  try {
+    const q = new URLSearchParams(window.location.search);
+    const pieces = q.get('pieces');
+    if (isPieceSetId(pieces)) merged.pieceSet = pieces;
+    const style = q.get('style');
+    if (style === 'majlis' || style === 'desert' || style === 'andalus') merged.style = style;
+    if (q.get('coords') === '0') merged.coordinates = false;
+    if (q.get('coords') === '1') merged.coordinates = true;
+    if (q.get('eval') === '1') merged.evalBar = true;
+    if (q.get('eval') === '0') merged.evalBar = false;
+    const lang = q.get('lang');
+    if (lang === 'ar' || lang === 'en') merged.lang = lang;
+  } catch { /* no URL access */ }
+  return merged;
+}
+function saveSettings(): void {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    localStorage.setItem(PIECES_KEY, settings.pieceSet);
+  } catch { /* ignore */ }
+}
+const pieceName = (type: PieceSymbol): string =>
+  L(type === 'k' ? 'pieceKing' : type === 'q' ? 'pieceQueen' : type === 'r' ? 'pieceRook'
+    : type === 'b' ? 'pieceBishop' : type === 'n' ? 'pieceKnight' : 'piecePawn');
+const svgPiece = (color: Color, type: PieceSymbol): string =>
+  pieceSvg(settings.pieceSet, color, type);
+const L = (key: Exclude<StringKey, 'botReplies' | 'phrases'>): string => t(settings.lang, key);
+
+/* ---------------- game state ---------------- */
+const store: ProfileStore = new LocalProfileStore();
+let profile: Profile | null = null;
+
+let game = new Chess();
+let orientation: Color = 'w';
+let humanColor: Color = 'w';
+let gameMode: Mode = settings.mode;
+let gameLevel: BotLevel = settings.level;
+let gameTc: TcPreset = TC_PRESETS[settings.tcIndex];
+let clocks: Record<Color, number> | null = null; // ms remaining
+let lastTickAt = 0;
+let clockStarted = false;
+let gameOver = false;
+let endHeadline = '';
+let endSub = '';
+let endKind: 'win' | 'loss' | 'draw' | null = null;
+let endReason = '';
+let endWinner: Color | null = null;
+let ratingDelta: { before: number; after: number } | null = null;
+let colorOverride: Color | null = null;
+let recorded = false;
+let selected: Square | null = null;
+let legalTargets: Move[] = [];
+let lastMove: { from: Square; to: Square } | null = null;
+let pendingPromotion: { from: Square; to: Square } | null = null;
+let botTimer: number | null = null;
+let premove: { from: Square; to: Square } | null = null;
+let premoveSelected: Square | null = null;
+let premoveTargets: Square[] = [];
+let hintMove: { from: Square; to: Square } | null = null;
+let endResult = '*';
+let zenMode = (() => {
+  try {
+    const z = new URLSearchParams(window.location.search).get('zen');
+    if (z === '1') return true;
+    if (z === '0') return false;
+  } catch { /* fall through to the saved setting */ }
+  return settings.focus;
+})();
+let localVoiceMuted = false;
+type PlayChoice = 'online' | 'bot' | 'local';
+let playChoice: PlayChoice = 'online';
+let activeTab: Tab = (() => {
+  try {
+    const q = new URLSearchParams(window.location.search);
+    if (q.get('table')) return 'game'; // invite link: straight to the table
+    const qa = q.get('qa');
+    if (qa === 'home') return 'home';
+    if (qa) return 'game';
+    const tab = q.get('tab');
+    return tab === 'play' || tab === 'tables' || tab === 'settings' || tab === 'game' || tab === 'chat'
+      ? tab : 'home'; // opening the link lands on a respectable home page
+  } catch { return 'home'; }
+})();
+let menuOpen = (() => {
+  try { return new URLSearchParams(window.location.search).get('menu') === '1'; }
+  catch { return false; }
+})();
+let stripExpanded = false;
+
+interface ChatMsg { from: 'me' | 'them'; name: string; text: string; country?: string; pending?: boolean }
+const chatMsgs: ChatMsg[] = [];
+
+/* ---------------- online (Phase 2) state ----------------
+   Choice notes:
+   - Auto-ready: sitting at a table readies you immediately (invite
+     link, quick match and lobby joins are all one-tap). No «جاهز»
+     button to hunt for; the banner says so plainly.
+   - Optimistic moves: your move shows instantly, then the server's
+     move_applied confirms it. On a server error we roll back to the
+     last server GameState. Premove stays bot-only (online premove
+     against a human clock needs more care than this phase allows). */
+interface OnlineState {
+  code: string;
+  conn: TableConnection | null;
+  status: ConnectionStatus | 'failed';
+  failReason: 'offline' | 'replaced' | 'generic' | null;
+  table: TableInfo | null;
+  game: OnlineGame | null;
+  mySeat: Seat | null;
+  myUserId: string | null;
+  /** serverTime - Date.now(), refreshed on snapshot/pong */
+  serverOffsetMs: number;
+  drawOfferBy: SeatColor | null;
+  drawOfferMine: boolean;
+  rematchMine: boolean;
+  rematchTheirs: boolean;
+  readySent: boolean;
+  startedToastShown: boolean;
+  pendingMove: { id: string; frozenClocks: Record<Color, number> | null } | null;
+  serverPgn: string | null;
+  voice: VoiceCall | null;
+  voiceState: VoiceState;
+  voiceFailure: VoiceFailure;
+  voiceMuted: boolean;
+  remoteMuted: boolean;
+  opponentVoiceWaiting: boolean;
+  pendingVoiceSignals: VoiceSignal[];
+  speakingSelf: boolean;
+  speakingRemote: boolean;
+}
+let online: OnlineState | null = null;
+const onlineChat: ChatMsg[] = [];
+let chatDraft = '';
+
+const isOnline = (): boolean => gameMode === 'online' && online !== null;
+const mySeatColor = (): Color | null =>
+  online?.mySeat === 'white' ? 'w' : online?.mySeat === 'black' ? 'b' : null;
+const seatToColor = (seat: SeatColor): Color => (seat === 'white' ? 'w' : 'b');
+const colorToSeat = (color: Color): SeatColor => (color === 'w' ? 'white' : 'black');
+const tableState = (): string => (online?.table?.state ?? '').toLowerCase();
+const onlinePlaying = (): boolean =>
+  isOnline() && (tableState() === 'playing' || online?.game?.status === 'active');
+
+const $ = <T extends HTMLElement = HTMLElement>(sel: string): T => {
+  const el = document.querySelector(sel);
+  if (!el) throw new Error(`missing element ${sel}`);
+  return el as T;
+};
+const esc = (s: string): string =>
+  s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
+
+function tcLabel(tc: TcPreset): string {
+  if (tc.minutes === null) return L('noClock');
+  return tc.increment > 0 ? `${tc.minutes}+${tc.increment}` : `${tc.minutes} ${L('minutes')}`;
+}
+function tcShort(tc: TcPreset): string {
+  return tc.minutes === null ? '∞' : `${tc.minutes}+${tc.increment}`;
+}
+function displayName(): string {
+  return profile?.name?.trim() ? profile.name.trim() : L('guest');
+}
+/** Arabic-Indic numerals in Arabic UI, western numerals in English. */
+function fmtNum(n: number): string {
+  return settings.lang === 'ar'
+    ? String(n).replace(/\d/g, (d) => '٠١٢٣٤٥٦٧٨٩'[Number(d)])
+    : String(n);
+}
+function botDisplayName(): string {
+  const lvl = gameLevel === 'easy' ? L('easy') : gameLevel === 'medium' ? L('medium') : L('hard');
+  return `${L('botName')} (${lvl})`;
+}
+function isHumanTurn(): boolean {
+  if (gameOver) return false;
+  if (gameMode === 'local') return true;
+  if (gameMode === 'online') {
+    const mine = mySeatColor();
+    return !!mine && onlinePlaying() && game.turn() === mine
+      && !online?.pendingMove && online?.status === 'open';
+  }
+  return game.turn() === humanColor;
+}
+function inProgress(): boolean {
+  if (isOnline()) return onlinePlaying() && !gameOver;
+  return !gameOver && game.history().length > 0;
+}
+
+/* ---------------- toast & modal ---------------- */
+let toastTimer: number | null = null;
+function toast(text: string): void {
+  let box = document.querySelector('.toast');
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'toast';
+    document.body.appendChild(box);
+  }
+  box.innerHTML = `<div>${esc(text)}</div>`;
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => { if (box) box.innerHTML = ''; }, 4200);
+}
+
+function confirmModal(text: string, yesLabel?: string, noLabel?: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const back = document.createElement('div');
+    back.className = 'modal-back';
+    back.innerHTML = `
+      <div class="modal" role="alertdialog" aria-modal="true">
+        <p>${esc(text)}</p>
+        <div class="row">
+          <button class="btn primary" data-yes>${esc(yesLabel ?? L('yes'))}</button>
+          <button class="btn" data-no>${esc(noLabel ?? L('cancel'))}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(back);
+    const done = (v: boolean): void => { back.remove(); resolve(v); };
+    back.querySelector('[data-yes]')?.addEventListener('click', () => done(true));
+    back.querySelector('[data-no]')?.addEventListener('click', () => done(false));
+    back.addEventListener('click', (e) => { if (e.target === back) done(false); });
+  });
+}
+
+/* ---------------- app skeleton ---------------- */
+function styleName(style: BoardStyle): string {
+  return style === 'majlis' ? L('styleMajlis') : style === 'desert' ? L('styleDesert') : L('styleAndalus');
+}
+
+/* inline SVG icons (stroke=currentColor, drawn for this app) */
+const ICONS: Record<string, string> = {
+  gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 6h9M16 6h5M3 12h3M10 12h11M3 18h11M18 18h3"/><circle cx="14" cy="6" r="2.3" fill="#262421"/><circle cx="8" cy="12" r="2.3" fill="#262421"/><circle cx="16" cy="18" r="2.3" fill="#262421"/></svg>',
+  mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg>',
+  micOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5.5A3 3 0 0 1 15 6v3M9 10v1a3 3 0 0 0 5.2 2M5.5 11a6.5 6.5 0 0 0 10.6 5M18.5 11a6.5 6.5 0 0 1-.7 2.7M12 17.5V21M8.5 21h7M4 4l16 16"/></svg>',
+  chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H4l2.3-2.9A8 8 0 1 1 21 12z"/></svg>',
+  flag: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4"/><path d="M5 4h12l-2.5 4L17 12H5"/></svg>',
+  dots: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="19" cy="12" r="1.9"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+  flip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v13M7 4L4 7M7 4l3 3M17 20V7M17 20l3-3M17 20l-3-3"/></svg>',
+  bulb: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 1 3.5 10.9c-.7.5-1 1.2-1 2.1h-5c0-.9-.3-1.6-1-2.1A6 6 0 0 1 12 3z"/></svg>',
+  invite: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c.8-3.2 3.2-5 6-5s5.2 1.8 6 5M18.5 5v6M15.5 8h6"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.2 10.8l7.6-3.6M8.2 13.2l7.6 3.6"/></svg>',
+  focus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
+  sound: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10v4h3.5L12 18V6l-4.5 4H4z"/><path d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7.5 7.5 0 0 1 0 10"/></svg>',
+  tables: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7.5" height="7.5" rx="1.5"/><rect x="13" y="3.5" width="7.5" height="7.5" rx="1.5"/><rect x="3.5" y="13" width="7.5" height="7.5" rx="1.5"/><rect x="13" y="13" width="7.5" height="7.5" rx="1.5"/></svg>',
+  profile: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.8"/><path d="M4.5 20.5c1-3.8 4-6 7.5-6s6.5 2.2 7.5 6"/></svg>',
+  home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5M6.5 9.5V20h11V9.5"/></svg>',
+  play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>',
+  takeback: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 6 4.5 10l4 4"/><path d="M4.5 10H14a5.5 5.5 0 0 1 0 11h-3"/></svg>',
+  globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg>',
+};
+
+function buildApp(): void {
+  document.documentElement.lang = settings.lang;
+  document.documentElement.dir = settings.lang === 'ar' ? 'rtl' : 'ltr';
+  document.title = settings.lang === 'ar' ? `${BRAND.nameAr} | ${BRAND.nameEn}` : `${BRAND.nameEn} | ${BRAND.nameAr}`;
+
+  const menuItem = (id: string, icon: string, label: string): string =>
+    `<button id="${id}"><span class="mi">${ICONS[icon]}</span>${esc(label)}</button>`;
+
+  $('#app').innerHTML = `
+  <div class="wrap">
+    <header class="top">
+      <div class="brand">
+        <div class="mark" aria-hidden="true">${svgPiece('w', 'n')}</div>
+        <h1>${esc(L('appName'))}</h1>
+      </div>
+      <div class="top-actions">
+        <button class="icon-btn" id="btn-invite-top" aria-label="${esc(L('invite'))}" title="${esc(L('invite'))}">${ICONS.invite}</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <section class="board-col" aria-label="${esc(L('appName'))}">
+        <div class="move-strip" id="move-strip" dir="ltr" aria-label="${esc(L('moves'))}"></div>
+        <div class="online-banner" id="online-banner" hidden></div>
+        <div class="player-bar" id="bar-top"></div>
+        <div class="board-row">
+          <div class="eval-bar" id="eval-bar" role="meter" aria-label="${esc(L('evalLabel'))}"
+               aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" ${settings.evalBar ? '' : 'hidden'}>
+            <div class="eval-white" id="eval-white"></div>
+            <span class="eval-num" id="eval-num"></span>
+          </div>
+          <div class="board-frame">
+            <div class="board style-${settings.style}${settings.coordinates ? '' : ' no-coords'}" id="board"
+                 tabindex="0" role="group" aria-label="${esc(L('boardLabel'))}"></div>
+          </div>
+        </div>
+        <div class="player-bar" id="bar-bottom"></div>
+
+        <button class="strip" id="strip" aria-expanded="${stripExpanded}" aria-label="${esc(L('moves'))}">
+          <span class="strip-status" id="strip-status" role="status"></span>
+          <span class="strip-opening" id="strip-opening"></span>
+          <span class="chev" aria-hidden="true">${stripExpanded ? '▴' : '▾'}</span>
+        </button>
+        <div class="strip-moves-full moves" id="strip-moves-full" ${stripExpanded ? '' : 'hidden'}></div>
+
+        <div class="action-wrap">
+          <div class="more-menu" id="more-menu" role="menu" ${menuOpen ? '' : 'hidden'}>
+            ${menuItem('btn-new', 'plus', L('newGame'))}
+            ${menuItem('btn-draw-menu', 'flag', L('drawOffer'))}
+            ${menuItem('btn-hint', 'bulb', L('hint'))}
+            ${menuItem('btn-flip', 'flip', L('flip'))}
+            <div class="menu-sep"></div>
+            ${menuItem('btn-copy-pgn-menu', 'copy', L('copyPgn'))}
+            ${menuItem('btn-share-card-menu', 'share', L('shareCard'))}
+            <div class="menu-sep"></div>
+            ${menuItem('btn-home-menu', 'home', L('home'))}
+          </div>
+          <div class="action-bar">
+            <button class="action-btn" id="btn-more" aria-haspopup="menu" aria-expanded="${menuOpen}" aria-label="${esc(L('more'))}">${ICONS.dots}<span>${esc(L('more'))}</span></button>
+            <button class="action-btn" id="btn-chat">${ICONS.chat}<span>${esc(L('chat'))}</span></button>
+            <button class="action-btn voice-centre" id="btn-voice">${ICONS.mic}<span>${esc(L('voiceTitle'))}</span></button>
+            <button class="action-btn" id="btn-takeback">${ICONS.takeback}<span>${esc(L('takeback'))}</span></button>
+            <button class="action-btn" id="btn-resign">${ICONS.flag}<span>${esc(L('resign'))}</span></button>
+          </div>
+        </div>
+      </section>
+
+      <aside class="panel" id="panel">
+        <div class="sheet-head">
+          <button class="btn sheet-back" id="btn-sheet-back">← ${esc(L('backToGame'))}</button>
+          <h2 id="sheet-title"></h2>
+        </div>
+        <div class="tab-body" id="tab-body"></div>
+      </aside>
+    </div>
+    <button class="btn zen-exit" id="btn-zen-exit" ${zenMode ? '' : 'hidden'}>${esc(L('zenExit'))}</button>
+    <nav class="bottom-nav" aria-label="${esc(L('appName'))}">
+      ${(['home', 'play', 'tables', 'settings'] as Tab[]).map((tab) =>
+        `<button data-tab="${tab}" class="${tab === activeTab ? 'active' : ''}" aria-current="${tab === activeTab}">${ICONS[tab === 'home' ? 'home' : tab === 'play' ? 'play' : tab === 'tables' ? 'tables' : 'gear']}<span>${esc(L(tab as 'home' | 'play' | 'tables' | 'settings'))}</span></button>`).join('')}
+    </nav>
+  </div>`;
+
+  const closeMenu = (): void => {
+    menuOpen = false;
+    const menu = document.querySelector<HTMLElement>('#more-menu');
+    if (menu) menu.hidden = true;
+    document.querySelector('#btn-more')?.setAttribute('aria-expanded', 'false');
+  };
+  const on = (sel: string, fn: () => void): void => {
+    document.querySelector(sel)?.addEventListener('click', () => { closeMenu(); fn(); });
+  };
+  on('#btn-new', () => void requestNewGame());
+  on('#btn-flip', () => {
+    orientation = orientation === 'w' ? 'b' : 'w';
+    renderBoard(true);
+    renderBars();
+    renderEval();
+  });
+  on('#btn-hint', () => showHint());
+  on('#btn-copy-pgn-menu', () => void copyPgn());
+  on('#btn-share-card-menu', () => void shareGameCard());
+  on('#btn-draw-menu', () => requestDraw());
+  on('#btn-home-menu', () => goTab('home'));
+  $('#btn-sheet-back').addEventListener('click', () => closeSheet());
+  document.querySelector('#btn-zen-exit')?.addEventListener('click', () => {
+    settings.focus = false;
+    saveSettings();
+    setZen(false);
+  });
+  $('#btn-invite-top').addEventListener('click', () => void invite());
+  $('#btn-voice').addEventListener('click', () => onVoiceButton());
+  $('#btn-chat').addEventListener('click', () => goTab('chat'));
+  $('#btn-resign').addEventListener('click', () => void requestResign());
+  $('#btn-takeback').addEventListener('click', () => void requestTakeback());
+  $('#btn-more').addEventListener('click', (e) => {
+    e.stopPropagation();
+    menuOpen = !menuOpen;
+    const menu = $('#more-menu');
+    menu.hidden = !menuOpen;
+    $('#btn-more').setAttribute('aria-expanded', String(menuOpen));
+  });
+  document.addEventListener('click', (e) => {
+    if (menuOpen && !(e.target as HTMLElement).closest('.action-wrap')) closeMenu();
+  });
+  $('#strip').addEventListener('click', () => {
+    stripExpanded = !stripExpanded;
+    const full = $('#strip-moves-full');
+    full.hidden = !stripExpanded;
+    $('#strip').setAttribute('aria-expanded', String(stripExpanded));
+    const chev = document.querySelector<HTMLElement>('#strip .chev');
+    if (chev) chev.textContent = stripExpanded ? '▴' : '▾';
+    if (stripExpanded) renderMovesInto(full);
+  });
+  document.body.classList.toggle('zen', zenMode);
+  const hintBtnInit = document.querySelector<HTMLElement>('#btn-hint');
+  if (hintBtnInit) hintBtnInit.hidden = !settings.hint;
+  syncView();
+  document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
+    b.addEventListener('click', () => goTab(b.dataset.tab as Tab));
+  });
+
+  attachBoardPointer();
+  renderTab();
+}
+
+/* ---------------- board rendering ---------------- */
+interface PieceEl { type: PieceSymbol; color: Color; square: Square; el: HTMLDivElement }
+let pieceEls: PieceEl[] = [];
+
+function squareXY(sq: Square): { col: number; row: number } {
+  const file = sq.charCodeAt(0) - 97;
+  const rank = sq.charCodeAt(1) - 49; // 0 = rank1
+  return orientation === 'w'
+    ? { col: file, row: 7 - rank }
+    : { col: 7 - file, row: rank };
+}
+function xySquare(col: number, row: number): Square {
+  const file = orientation === 'w' ? col : 7 - col;
+  const rank = orientation === 'w' ? 7 - row : row;
+  return `${'abcdefgh'[file]}${rank + 1}` as Square;
+}
+function placePiece(p: PieceEl): void {
+  const { col, row } = squareXY(p.square);
+  p.el.style.transform = `translate(${col * 100}%, ${row * 100}%)`;
+}
+
+function renderBoard(rebuild = false): void {
+  const board = $('#board');
+  board.className = `board style-${settings.style}${settings.coordinates ? '' : ' no-coords'}`;
+
+  if (rebuild || !board.querySelector('.sq')) {
+    board.querySelectorAll('.sq').forEach((e) => e.remove());
+    pieceEls = [];
+    board.querySelectorAll('.piece').forEach((e) => e.remove());
+    for (let row = 0; row < 8; row++) {
+      for (let col = 0; col < 8; col++) {
+        const sq = xySquare(col, row);
+        const file = sq.charCodeAt(0) - 97;
+        const rank = sq.charCodeAt(1) - 49;
+        const div = document.createElement('div');
+        div.className = `sq ${(file + rank) % 2 === 1 ? 'light' : 'dark'}`;
+        div.dataset.square = sq;
+        div.style.left = `${col * 12.5}%`;
+        div.style.top = `${row * 12.5}%`;
+        let coords = '';
+        if (col === 0) coords += `<span class="coord rank">${rank + 1}</span>`;
+        if (row === 7) coords += `<span class="coord file">${'abcdefgh'[file]}</span>`;
+        div.innerHTML = coords;
+        board.appendChild(div);
+      }
+    }
+  }
+
+  // highlights
+  const checkSquare = game.isCheck()
+    ? (game.board().flat().find((s) => s && s.type === 'k' && s.color === game.turn())?.square ?? null)
+    : null;
+  board.querySelectorAll<HTMLElement>('.sq').forEach((div) => {
+    const sq = div.dataset.square as Square;
+    div.classList.toggle('last', !!lastMove && (sq === lastMove.from || sq === lastMove.to));
+    div.classList.toggle('selected', sq === selected);
+    div.classList.toggle('check', sq === checkSquare);
+    div.classList.toggle('hint-sq', !!hintMove && (sq === hintMove.from || sq === hintMove.to));
+    div.classList.toggle('premove-sq',
+      (!!premove && (sq === premove.from || sq === premove.to)) || sq === premoveSelected);
+    div.classList.toggle('premove-target', premoveTargets.includes(sq));
+    div.querySelector('.dot')?.remove();
+    const target = legalTargets.find((m) => m.to === sq);
+    if (target) {
+      const dot = document.createElement('span');
+      dot.className = `dot${target.captured ? ' capture' : ''}`;
+      dot.innerHTML = '<i></i>';
+      div.appendChild(dot);
+    }
+  });
+
+  board.querySelector('.hint-arrow')?.remove();
+  if (hintMove) {
+    const a = squareXY(hintMove.from);
+    const b = squareXY(hintMove.to);
+    const arrow = document.createElement('div');
+    arrow.className = 'hint-arrow';
+    arrow.setAttribute('aria-hidden', 'true');
+    arrow.innerHTML = `<svg viewBox="0 0 800 800" preserveAspectRatio="none">
+      <defs><marker id="hint-head" markerWidth="4" markerHeight="4" refX="2.2" refY="2" orient="auto">
+        <path d="M0 0 L4 2 L0 4 Z" fill="#f0d48a"/></marker></defs>
+      <line x1="${a.col * 100 + 50}" y1="${a.row * 100 + 50}" x2="${b.col * 100 + 50}" y2="${b.row * 100 + 50}"
+        stroke="#f0d48a" stroke-width="26" stroke-linecap="round" opacity="0.85" marker-end="url(#hint-head)"/>
+    </svg>`;
+    board.appendChild(arrow);
+  }
+
+  // pieces: diff against previous so moves slide instead of jumping
+  const wanted: { type: PieceSymbol; color: Color; square: Square }[] = [];
+  for (const row of game.board()) {
+    for (const s of row) if (s) wanted.push({ type: s.type, color: s.color, square: s.square });
+  }
+  const used = new Set<PieceEl>();
+  const next: PieceEl[] = [];
+  // exact-square matches first, then nearest same piece (the mover)
+  const match = (w: (typeof wanted)[number], exactOnly: boolean): PieceEl | undefined => {
+    let best: PieceEl | undefined;
+    let bestDist = Infinity;
+    for (const p of pieceEls) {
+      if (used.has(p) || p.type !== w.type || p.color !== w.color) continue;
+      if (exactOnly && p.square !== w.square) continue;
+      const a = squareXY(p.square);
+      const b = squareXY(w.square);
+      const d = Math.abs(a.col - b.col) + Math.abs(a.row - b.row);
+      if (d < bestDist) { bestDist = d; best = p; }
+    }
+    return best;
+  };
+  const unmatched: typeof wanted = [];
+  for (const w of wanted) {
+    const p = match(w, true);
+    if (p) { used.add(p); p.square = w.square; next.push(p); }
+    else unmatched.push(w);
+  }
+  for (const w of unmatched) {
+    // promotion: a pawn element may become the promoted piece
+    let p = match(w, false);
+    if (!p) {
+      const pawn = pieceEls.find((x) => !used.has(x) && x.type === 'p' && x.color === w.color);
+      if (pawn) { p = pawn; p.type = w.type; p.el.innerHTML = svgPiece(w.color, w.type); }
+    }
+    if (p) {
+      used.add(p);
+      p.square = w.square;
+      next.push(p);
+    } else {
+      const el = document.createElement('div');
+      el.className = `piece ${w.color === 'w' ? 'white' : 'black'}`;
+      el.innerHTML = svgPiece(w.color, w.type);
+      el.setAttribute('aria-hidden', 'true');
+      el.dataset.square = w.square;
+      board.appendChild(el);
+      const created: PieceEl = { type: w.type, color: w.color, square: w.square, el };
+      placePiece(created);
+      next.push(created);
+    }
+  }
+  for (const p of pieceEls) {
+    if (used.has(p)) continue;
+    // captured piece fades/scales out under the capturer; others vanish
+    if (lastMove && p.square === lastMove.to && !rebuild) {
+      p.el.classList.add('captured-out');
+      const el = p.el;
+      window.setTimeout(() => el.remove(), 210);
+    } else {
+      p.el.remove();
+    }
+  }
+  pieceEls = next;
+  for (const p of pieceEls) {
+    p.el.dataset.square = p.square;
+    p.el.classList.toggle('lifted', p.square === selected);
+    p.el.classList.toggle('mine', isHumanTurn() && p.color === game.turn());
+    if (!p.el.classList.contains('dragging')) placePiece(p);
+  }
+  renderPromotion();
+}
+
+function renderPromotion(): void {
+  const board = $('#board');
+  board.querySelector('.promo-overlay')?.remove();
+  if (!pendingPromotion) return;
+  const color = game.turn();
+  const overlay = document.createElement('div');
+  overlay.className = 'promo-overlay';
+  overlay.innerHTML = `
+    <h2>${esc(L('promotion'))}</h2>
+    <div class="promo-row">
+      ${(['q', 'r', 'b', 'n'] as PieceSymbol[]).map((p) =>
+        `<button data-promo="${p}" aria-label="${esc(pieceName(p))}">${svgPiece(color, p)}</button>`).join('')}
+    </div>
+    <button class="btn" data-promo-cancel>${esc(L('cancel'))}</button>`;
+  board.appendChild(overlay);
+  overlay.querySelectorAll<HTMLButtonElement>('[data-promo]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const promo = b.dataset.promo as PieceSymbol;
+      const pending = pendingPromotion;
+      pendingPromotion = null;
+      if (pending) doMove(pending.from, pending.to, promo);
+    });
+  });
+  overlay.querySelector('[data-promo-cancel]')?.addEventListener('click', () => {
+    pendingPromotion = null;
+    clearSelection();
+    renderBoard();
+  });
+}
+
+function clearSelection(): void {
+  selected = null;
+  legalTargets = [];
+}
+function selectSquare(sq: Square): void {
+  selected = sq;
+  legalTargets = game.moves({ square: sq, verbose: true });
+  playSound('select');
+}
+
+/** Legal targets if it were the human's turn now (for premove queueing). */
+function premoveTargetsFor(sq: Square): Square[] {
+  const parts = game.fen().split(' ');
+  parts[1] = humanColor;
+  parts[3] = '-'; // en passant cannot be premoved reliably
+  try {
+    const clone = new Chess(parts.join(' '));
+    return [...new Set(clone.moves({ square: sq, verbose: true }).map((m) => m.to))];
+  } catch {
+    return [];
+  }
+}
+function clearPremove(notify = false): void {
+  if (premove && notify) toast(L('premoveCancelled'));
+  premove = null;
+  premoveSelected = null;
+  premoveTargets = [];
+}
+function canPremove(): boolean {
+  return gameMode === 'bot' && !gameOver && !pendingPromotion && game.turn() !== humanColor;
+}
+
+/* pointer: tap-to-move + drag (+ tap-tap premove while the bot thinks) */
+function attachBoardPointer(): void {
+  const board = $('#board');
+  let drag: { from: Square; piece: PieceEl; startX: number; startY: number; active: boolean } | null = null;
+
+  const squareAt = (e: PointerEvent): Square | null => {
+    const rect = board.getBoundingClientRect();
+    const col = Math.floor(((e.clientX - rect.left) / rect.width) * 8);
+    const row = Math.floor(((e.clientY - rect.top) / rect.height) * 8);
+    if (col < 0 || col > 7 || row < 0 || row > 7) return null;
+    return xySquare(col, row);
+  };
+
+  board.addEventListener('contextmenu', (e) => {
+    if (premove || premoveSelected) {
+      e.preventDefault();
+      clearPremove(true);
+      renderBoard();
+    }
+  });
+
+  board.addEventListener('pointerdown', (e) => {
+    if (pendingPromotion) return;
+    const sq = squareAt(e);
+    if (!sq) return;
+    if (!isHumanTurn()) {
+      // premove: tap own piece, then tap its destination
+      if (!canPremove()) return;
+      if (premoveSelected && premoveTargets.includes(sq)) {
+        premove = { from: premoveSelected, to: sq };
+        premoveSelected = null;
+        premoveTargets = [];
+        playSound('select');
+        toast(L('premoveSet'));
+        renderBoard();
+        return;
+      }
+      const piece = game.get(sq);
+      if (piece && piece.color === humanColor) {
+        premove = null;
+        premoveSelected = sq;
+        premoveTargets = premoveTargetsFor(sq);
+        playSound('select');
+      } else {
+        clearPremove();
+      }
+      renderBoard();
+      return;
+    }
+    hintMove = null;
+    if (selected && legalTargets.some((m) => m.to === sq)) {
+      attemptMove(selected, sq);
+      return;
+    }
+    const piece = game.get(sq);
+    if (piece && piece.color === game.turn()) {
+      selectSquare(sq);
+      renderBoard();
+      const el = pieceEls.find((p) => p.square === sq);
+      if (el) {
+        drag = { from: sq, piece: el, startX: e.clientX, startY: e.clientY, active: false };
+        board.setPointerCapture(e.pointerId);
+      }
+    } else if (selected) {
+      clearSelection();
+      renderBoard();
+    }
+  });
+
+  board.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.active && Math.hypot(dx, dy) < 8) return;
+    drag.active = true;
+    const rect = board.getBoundingClientRect();
+    const size = rect.width / 8;
+    drag.piece.el.classList.add('dragging');
+    drag.piece.el.style.transform =
+      `translate(${e.clientX - rect.left - size / 2}px, ${e.clientY - rect.top - size / 2}px)`;
+  });
+
+  const finish = (e: PointerEvent): void => {
+    if (!drag) return;
+    const wasDrag = drag.active;
+    const from = drag.from;
+    drag.piece.el.classList.remove('dragging');
+    drag = null;
+    if (wasDrag) {
+      const sq = squareAt(e);
+      if (sq && sq !== from && legalTargets.some((m) => m.to === sq)) {
+        attemptMove(from, sq);
+      } else {
+        renderBoard(); // snap back
+      }
+    }
+  };
+  board.addEventListener('pointerup', finish);
+  board.addEventListener('pointercancel', finish);
+}
+
+function attemptMove(from: Square, to: Square): void {
+  const candidates = game.moves({ square: from, verbose: true }).filter((m) => m.to === to);
+  if (candidates.length === 0) {
+    playSound('illegal');
+    clearSelection();
+    renderBoard();
+    return;
+  }
+  if (candidates.some((m) => m.promotion)) {
+    pendingPromotion = { from, to };
+    renderBoard();
+    return;
+  }
+  doMove(from, to);
+}
+
+function doMove(from: Square, to: Square, promotion?: PieceSymbol): void {
+  if (isOnline()) {
+    doOnlineMove(from, to, promotion);
+    return;
+  }
+  let move: Move;
+  try {
+    move = game.move({ from, to, promotion });
+  } catch {
+    playSound('illegal');
+    clearSelection();
+    renderBoard();
+    return;
+  }
+  afterMove(move);
+}
+
+function afterMove(move: Move): void {
+  lastMove = { from: move.from, to: move.to };
+  clearSelection();
+  if (clocks) {
+    clocks[move.color] += gameTc.increment * 1000;
+    clockStarted = true;
+    lastTickAt = performance.now();
+  }
+  if (game.isCheckmate() || game.isDraw() || game.isStalemate()) playSound('end');
+  else if (game.isCheck()) playSound('check');
+  else if (move.captured) playSound('capture');
+  else playSound('move');
+  renderAll();
+  if (!checkGameEnd()) {
+    maybeBotMove(move);
+    if (premove && isHumanTurn()) {
+      const queued = premove;
+      clearPremove();
+      window.setTimeout(() => {
+        if (gameOver || !isHumanTurn()) return;
+        if (game.get(queued.from)?.color !== game.turn()) { renderBoard(); return; }
+        const candidates = game.moves({ square: queued.from, verbose: true })
+          .filter((m) => m.to === queued.to);
+        if (candidates.length === 0) { renderBoard(); return; } // no longer legal
+        doMove(queued.from, queued.to, candidates.some((m) => m.promotion) ? 'q' : undefined);
+      }, 90);
+    }
+  } else {
+    clearPremove();
+  }
+}
+
+function maybeBotMove(last?: Move): void {
+  if (gameMode !== 'bot' || gameOver || game.turn() === humanColor) return;
+  renderStatus();
+  if (botTimer) window.clearTimeout(botTimer);
+  botTimer = window.setTimeout(() => {
+    botTimer = null;
+    if (gameOver || gameMode !== 'bot' || game.turn() === humanColor) return;
+    const choice = chooseBotMove(game.fen(), gameLevel);
+    if (!choice) return;
+    const move = game.move({ from: choice.from, to: choice.to, promotion: choice.promotion });
+    // occasional friendly banter after a capture or check
+    if ((move.captured || game.isCheck()) && Math.random() < 0.3) {
+      const replies = list(settings.lang, 'botReplies');
+      pushChat('them', botDisplayName(), replies[Math.floor(Math.random() * replies.length)]);
+    }
+    void last;
+    afterMove(move);
+  }, 420 + Math.random() * 450);
+}
+
+/* ---------------- game flow ---------------- */
+function startGame(): void {
+  if (online) leaveOnlineTable(false);
+  closeResultDialog();
+  if (botTimer) { window.clearTimeout(botTimer); botTimer = null; }
+  game = new Chess();
+  gameMode = settings.mode;
+  gameLevel = settings.level;
+  gameTc = TC_PRESETS[settings.tcIndex];
+  humanColor = colorOverride ?? (settings.colorChoice === 'random'
+    ? (Math.random() < 0.5 ? 'w' : 'b')
+    : settings.colorChoice);
+  colorOverride = null;
+  orientation = gameMode === 'bot' ? humanColor : 'w';
+  clocks = gameTc.minutes === null
+    ? null
+    : { w: gameTc.minutes * 60_000, b: gameTc.minutes * 60_000 };
+  clockStarted = false;
+  gameOver = false;
+  recorded = false;
+  endHeadline = '';
+  endSub = '';
+  endKind = null;
+  endReason = '';
+  endWinner = null;
+  ratingDelta = null;
+  lastMove = null;
+  pendingPromotion = null;
+  hintMove = null;
+  endResult = '*';
+  clearPremove();
+  clearSelection();
+  renderBoard(true);
+  renderAll();
+  maybeBotMove();
+}
+
+async function requestNewGame(): Promise<void> {
+  if (inProgress() && !(await confirmModal(L('confirmNew')))) return;
+  startGame();
+  showGame();
+}
+
+function closeResultDialog(): void {
+  document.querySelector('#result-back')?.remove();
+}
+
+function showResultDialog(): void {
+  closeResultDialog();
+  const me: Color = gameMode === 'bot' ? humanColor
+    : gameMode === 'online' ? (mySeatColor() ?? orientation) : orientation;
+  const opp: Color = me === 'w' ? 'b' : 'w';
+  const playerCard = (color: Color): string => {
+    const info = playerInfo(color);
+    const won = endWinner === color;
+    return `<div class="result-player">
+      <div class="result-avatar${won ? ' winner' : ''}">${info.avatarHtml}</div>
+      <div class="result-name"><span dir="auto">${esc(info.name)}</span>${flagHtml(info.country, settings.lang)}</div>
+    </div>`;
+  };
+  const delta = ratingDelta ? ratingDelta.after - ratingDelta.before : null;
+  const ratingHtml = gameMode === 'bot' || (gameMode === 'online' && ratingDelta) ? `
+    <div class="result-rating" id="result-rating">
+      <span class="rr-num" id="rr-num">${fmtNum(ratingDelta?.after
+        ?? profile?.ratings[categoryFor(gameTc.minutes)].rating ?? 1500)}</span>
+      <span class="rr-delta ${delta === null ? '' : delta > 0 ? 'up' : delta < 0 ? 'down' : ''}" id="rr-delta" dir="ltr">${
+        delta === null ? '' : `${delta > 0 ? '+' : delta < 0 ? '−' : ''}${fmtNum(Math.abs(delta))}`}</span>
+      <div class="rr-label">${esc(L('eloLabel'))}</div>
+    </div>` : '';
+  const line = endKind === 'win' ? L('winLine') : endKind === 'loss' ? L('lossLine') : L('drawLine');
+  const back = document.createElement('div');
+  back.className = 'result-back';
+  back.id = 'result-back';
+  back.innerHTML = `
+    <div class="result-top">
+      <button class="result-icon-btn" id="result-share" aria-label="${esc(L('shareCard'))}">${ICONS.share}</button>
+      <button class="result-icon-btn" id="result-close" aria-label="${esc(L('close'))}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg>
+      </button>
+    </div>
+    <div class="result-card" role="alertdialog" aria-modal="true" aria-label="${esc(L('gameOver'))}">
+      <h2 class="result-headline">${esc(endHeadline)}</h2>
+      <p class="result-reason" id="result-sub">${esc(endReason || endSub)}</p>
+      <div class="result-vs">
+        ${playerCard(me)}
+        <div class="result-vs-word" aria-hidden="true">${esc(L('vs'))}</div>
+        ${playerCard(opp)}
+      </div>
+      <div class="result-actions">
+        <button class="btn result-btn" id="result-rematch">${esc(online?.rematchTheirs && !online?.rematchMine ? L('onlineRematchAccept') : L('rematch'))}</button>
+        <button class="btn result-btn" id="result-new">${esc(L('newGame'))}</button>
+      </div>
+      ${ratingHtml}
+      <p class="result-line">${esc(line)}</p>
+    </div>`;
+  document.body.appendChild(back);
+  hydrateFlags(back);
+  back.querySelector('#result-rematch')?.addEventListener('click', () => {
+    if (isOnline() && online) {
+      // Server rematch: colours swap there; we wait for the opponent.
+      if (!mySeatColor()) { closeResultDialog(); return; }
+      online.rematchMine = true;
+      online.conn?.send('rematch', {});
+      const btn = back.querySelector<HTMLButtonElement>('#result-rematch');
+      if (btn) { btn.disabled = true; btn.textContent = L('onlineRematchWaiting'); }
+      renderOnlineBanner();
+      return;
+    }
+    // rematch swaps colours, like sitting across the majlis
+    if (gameMode === 'bot') colorOverride = humanColor === 'w' ? 'b' : 'w';
+    closeResultDialog();
+    startGame();
+  });
+  back.querySelector('#result-new')?.addEventListener('click', () => {
+    closeResultDialog();
+    startGame();
+  });
+  back.querySelector('#result-close')?.addEventListener('click', closeResultDialog);
+  back.querySelector('#result-share')?.addEventListener('click', () => void shareGameCard());
+  back.addEventListener('click', (e) => { if (e.target === back) closeResultDialog(); });
+}
+
+function finishGame(
+  headline: string, sub: string, humanResult: GameResult | null, resultTag = '*',
+  winner: Color | null = null, reason = '',
+): void {
+  if (gameOver) return;
+  gameOver = true;
+  endResult = resultTag;
+  endWinner = winner;
+  endKind = humanResult ?? (winner === null ? 'draw' : null);
+  endReason = reason;
+  ratingDelta = null;
+  clearPremove();
+  hintMove = null;
+  endHeadline = headline;
+  endSub = sub;
+  if (botTimer) { window.clearTimeout(botTimer); botTimer = null; }
+  playSound('end');
+  clearSelection();
+  renderAll();
+  showResultDialog();
+  if (gameMode === 'bot' && humanResult && !recorded) {
+    recorded = true;
+    void store.recordGame({
+      opponent: botDisplayName(),
+      opponentRating: BOT_RATINGS[gameLevel],
+      result: humanResult,
+      timeControl: tcShort(gameTc),
+      category: categoryFor(gameTc.minutes),
+      moves: Math.ceil(game.history().length / 2),
+    }).then(async (entry) => {
+      profile = await store.getProfile();
+      ratingDelta = { before: entry.ratingBefore, after: entry.ratingAfter };
+      endSub = `${sub} · ${L('ratingChange')} ${entry.ratingBefore} → ${entry.ratingAfter}`;
+      renderStatus();
+      const numEl = document.querySelector<HTMLElement>('#rr-num');
+      const deltaEl = document.querySelector<HTMLElement>('#rr-delta');
+      if (numEl) numEl.textContent = fmtNum(entry.ratingAfter);
+      if (deltaEl) {
+        const d = entry.ratingAfter - entry.ratingBefore;
+        deltaEl.textContent = `${d > 0 ? '+' : d < 0 ? '−' : ''}${fmtNum(Math.abs(d))}`;
+        deltaEl.classList.toggle('up', d > 0);
+        deltaEl.classList.toggle('down', d < 0);
+      }
+      if (activeTab === 'settings' || activeTab === 'home') renderTab();
+    });
+  }
+}
+
+function checkGameEnd(): boolean {
+  if (isOnline()) return gameOver; // the server adjudicates online endings
+  if (gameOver) return true;
+  const humanWon = (winner: Color): GameResult | null =>
+    gameMode === 'bot' ? (winner === humanColor ? 'win' : 'loss') : null;
+  if (game.isCheckmate()) {
+    const winner: Color = game.turn() === 'w' ? 'b' : 'w';
+    const headline = gameMode === 'bot'
+      ? (winner === humanColor ? L('youWonBig') : L('youLostBig'))
+      : (winner === 'w' ? L('whiteWins') : L('blackWins'));
+    finishGame(headline, L('checkmate'), humanWon(winner), winner === 'w' ? '1-0' : '0-1', winner, L('byCheckmate'));
+    return true;
+  }
+  if (game.isStalemate()) { finishGame(L('draw'), L('stalemate'), 'draw', '1/2-1/2', null, L('stalemate')); return true; }
+  if (game.isDraw()) { finishGame(L('draw'), L('drawAgreed'), 'draw', '1/2-1/2', null, L('drawAgreed')); return true; }
+  return false;
+}
+
+async function requestResign(): Promise<void> {
+  if (isOnline()) {
+    if (!mySeatColor() || gameOver || !onlinePlaying()) return;
+    if (!(await confirmModal(L('confirmResign')))) return;
+    online?.conn?.send('resign', {});
+    return;
+  }
+  if (gameOver || game.history().length === 0) return;
+  if (!(await confirmModal(L('confirmResign')))) return;
+  const loser: Color = gameMode === 'bot' ? humanColor : game.turn();
+  const winner: Color = loser === 'w' ? 'b' : 'w';
+  const headline = gameMode === 'bot'
+    ? L('youLostBig')
+    : (winner === 'w' ? L('whiteWins') : L('blackWins'));
+  const loserName = loser === 'w' ? L('playerWhite') : L('playerBlack');
+  finishGame(headline, `${loserName} ${L('resigned')}`,
+    gameMode === 'bot' ? 'loss' : null, winner === 'w' ? '1-0' : '0-1', winner,
+    gameMode === 'bot' ? L('youResigned') : `${loserName} ${L('resigned')}`);
+}
+
+function requestDraw(): void {
+  if (isOnline()) {
+    if (!mySeatColor() || gameOver || !onlinePlaying()) return;
+    const mine = colorToSeat(mySeatColor() as Color);
+    if (online && online.drawOfferBy && online.drawOfferBy !== mine) {
+      online.conn?.send('draw_accept', {});
+    } else if (online && !online.drawOfferMine) {
+      online.drawOfferMine = true;
+      online.conn?.send('draw_offer', {});
+      toast(L('onlineDrawSent'));
+      renderOnlineBanner();
+    }
+    return;
+  }
+  if (gameOver || game.history().length === 0) return;
+  if (gameMode === 'local') {
+    finishGame(L('draw'), L('drawAgreed'), null, '1/2-1/2', null, L('drawAgreed'));
+    return;
+  }
+  const botColor: Color = humanColor === 'w' ? 'b' : 'w';
+  // Bot accepts when it is not clearly better (<= ~0.8 pawns ahead).
+  if (botAdvantage(game.fen(), botColor) <= 80) {
+    finishGame(L('draw'), L('drawAgreed'), 'draw', '1/2-1/2', null, L('drawAgreed'));
+  } else {
+    toast(L('drawDeclined'));
+  }
+}
+
+/* takeback (تراجع): undo a mistaken move, by consent online */
+let takebackPending = false;
+async function requestTakeback(): Promise<void> {
+  if (gameOver || game.history().length === 0) { toast(L('takebackNone')); return; }
+  if (isOnline()) {
+    if (!mySeatColor() || !onlinePlaying() || takebackPending) return;
+    takebackPending = true;
+    online?.conn?.send('takeback_offer', {});
+    toast(L('takebackSent'));
+    return;
+  }
+  if (gameMode === 'local') {
+    if (!(await confirmModal(L('confirmTakeback')))) return;
+    game.undo();
+  } else {
+    // vs computer: undo the full round (bot reply + your move) so it is
+    // your turn again at the position before the mistake.
+    if (botTimer) { window.clearTimeout(botTimer); botTimer = null; }
+    if (game.turn() === humanColor) { game.undo(); game.undo(); }
+    else game.undo();
+    if (game.history().length === 0) clockStarted = false;
+  }
+  const hist = game.history({ verbose: true });
+  const last = hist[hist.length - 1];
+  lastMove = last ? { from: last.from, to: last.to } : null;
+  hintMove = null;
+  clearPremove();
+  clearSelection();
+  playSound('move');
+  renderBoard(true);
+  renderAll();
+  toast(L('takebackDone'));
+}
+
+/* clocks */
+window.setInterval(() => {
+  if (isOnline()) {
+    if (clocks && !gameOver) {
+      clocks = onlineClocksNow();
+      renderClocks();
+    }
+    return;
+  }
+  if (!clocks || gameOver || !clockStarted) return;
+  const now = performance.now();
+  const elapsed = now - lastTickAt;
+  lastTickAt = now;
+  const turn = game.turn();
+  clocks[turn] -= elapsed;
+  if (clocks[turn] <= 0) {
+    clocks[turn] = 0;
+    const winner: Color = turn === 'w' ? 'b' : 'w';
+    const headline = gameMode === 'bot'
+      ? (winner === humanColor ? L('youWonBig') : L('youLostBig'))
+      : (winner === 'w' ? L('whiteWins') : L('blackWins'));
+    finishGame(headline, L('flagFall'),
+      gameMode === 'bot' ? (winner === humanColor ? 'win' : 'loss') : null,
+      winner === 'w' ? '1-0' : '0-1', winner, L('byTime'));
+    return;
+  }
+  renderClocks();
+}, 100);
+
+function formatClock(ms: number): string {
+  const totalSec = Math.max(0, ms / 1000);
+  const m = Math.floor(totalSec / 60);
+  const s = Math.floor(totalSec % 60);
+  if (totalSec < 20) return `${m}:${String(s).padStart(2, '0')}.${Math.floor((totalSec % 1) * 10)}`;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+/* ---------------- bars / status / moves ---------------- */
+function capturedBy(color: Color): { pieces: PieceSymbol[]; enemy: Color; material: number } {
+  const initial: Record<PieceSymbol, number> = { p: 8, n: 2, b: 2, r: 2, q: 1, k: 1 };
+  const present: Record<Color, Record<PieceSymbol, number>> = {
+    w: { p: 0, n: 0, b: 0, r: 0, q: 0, k: 0 },
+    b: { p: 0, n: 0, b: 0, r: 0, q: 0, k: 0 },
+  };
+  for (const row of game.board()) for (const s of row) if (s) present[s.color][s.type] += 1;
+  const enemy: Color = color === 'w' ? 'b' : 'w';
+  const order: PieceSymbol[] = ['q', 'r', 'b', 'n', 'p'];
+  const pieces: PieceSymbol[] = [];
+  let material = 0;
+  for (const p of order) {
+    const missing = Math.max(0, initial[p] - present[enemy][p]);
+    // promotions can make "missing" negative for pieces; pawns cover it roughly
+    for (let i = 0; i < missing; i++) pieces.push(p);
+    material += missing * PIECE_VALUES[p];
+    const mineMissing = Math.max(0, initial[p] - present[color][p]);
+    material -= mineMissing * PIECE_VALUES[p];
+  }
+  return { pieces, enemy, material };
+}
+
+function avatarHtml(av: string, color: Color): string {
+  const piece = AVATAR_PIECE[av];
+  return piece ? svgPiece(color, piece) : esc(av);
+}
+
+interface PlayerBarInfo {
+  name: string; avatarHtml: string; rating: number | null; country: string;
+  connected: boolean | null; speaking: boolean;
+}
+function playerInfo(color: Color): PlayerBarInfo {
+  if (gameMode === 'online' && online) {
+    const seat = online.table?.seats[colorToSeat(color)] ?? null;
+    const mine = mySeatColor() === color;
+    const speaking = mine ? online.speakingSelf
+      : mySeatColor() !== null && online.speakingRemote;
+    if (!seat) {
+      return {
+        name: L('waiting'), avatarHtml: svgPiece(color, 'k'),
+        rating: null, country: '', connected: null, speaking: false,
+      };
+    }
+    return {
+      name: seat.name,
+      avatarHtml: mine ? avatarHtml(profile?.avatar ?? '♞', color) : svgPiece(color, 'n'),
+      rating: typeof seat.rating === 'number' ? seat.rating : null,
+      country: seat.country ?? '',
+      connected: seat.connected !== false,
+      speaking,
+    };
+  }
+  if (gameMode === 'local') {
+    return {
+      name: color === 'w' ? L('playerWhite') : L('playerBlack'),
+      avatarHtml: svgPiece(color, 'k'),
+      rating: null,
+      country: '',
+      connected: null, speaking: false,
+    };
+  }
+  if (color === humanColor) {
+    return {
+      name: displayName(),
+      avatarHtml: avatarHtml(profile?.avatar ?? '♞', color),
+      rating: profile ? profile.ratings[categoryFor(gameTc.minutes)].rating : null,
+      country: profile?.country ?? '',
+      connected: null, speaking: false,
+    };
+  }
+  return {
+    name: L('botName'), avatarHtml: svgPiece(color, 'n'),
+    rating: BOT_RATINGS[gameLevel], country: '', connected: null, speaking: false,
+  };
+}
+
+function renderBars(): void {
+  const top: Color = orientation === 'w' ? 'b' : 'w';
+  const bottom: Color = orientation;
+  for (const [id, color] of [['#bar-top', top], ['#bar-bottom', bottom]] as const) {
+    const info = playerInfo(color);
+    const cap = capturedBy(color);
+    const mat = cap.material > 0 ? `<span class="mat" dir="ltr">+${fmtNum(cap.material)}</span>` : '';
+    const capturedHtml = cap.pieces.map((pc) => svgPiece(cap.enemy, pc)).join('');
+    $(id).dataset.color = color;
+    const presence = info.connected === null ? ''
+      : `<span class="presence ${info.connected ? 'on' : 'off'}" title="${esc(info.connected ? L('on') : L('onlineOpponentDisconnected'))}" aria-hidden="true"></span>`;
+    $(id).innerHTML = `
+      <span class="avatar${info.speaking ? ' speaking' : ''}" aria-hidden="true">${info.avatarHtml}</span>
+      <span class="who">
+        <span class="name-line">
+          ${presence}<span class="name" dir="auto" title="${esc(info.name)}">${esc(info.name)}</span>${flagHtml(info.country, settings.lang)}
+        </span>
+        <span class="captured" role="img" aria-label="${esc(L('capturedLabel'))}: ${cap.pieces.length}">${capturedHtml}${mat}${info.rating !== null ? `<span class="rating-tag">${esc(L('eloLabel'))} ${fmtNum(info.rating)}</span>` : ''}</span>
+      </span>
+      <span class="clock ${clocks ? '' : 'none'}" data-clock="${color}">${clocks ? formatClock(clocks[color]) : '∞'}</span>`;
+  }
+  hydrateFlags();
+  renderClocks();
+}
+
+function renderClocks(): void {
+  if (!clocks) return;
+  document.querySelectorAll<HTMLElement>('[data-clock]').forEach((el) => {
+    const color = el.dataset.clock as Color;
+    const ms = clocks ? clocks[color] : 0;
+    el.textContent = formatClock(ms);
+    el.classList.toggle('running', !gameOver && (isOnline() ? onlinePlaying() : clockStarted) && game.turn() === color);
+    el.classList.toggle('low', ms < 30_000);
+  });
+}
+
+function renderStatus(): void {
+  const statusEl = document.querySelector<HTMLElement>('#strip-status');
+  const openingEl = document.querySelector<HTMLElement>('#strip-opening');
+  const movesEl = document.querySelector<HTMLElement>('#move-strip');
+  if (!statusEl || !openingEl || !movesEl) return;
+  if (gameOver) {
+    statusEl.textContent = endHeadline;
+    openingEl.textContent = endSub;
+  } else {
+    let main: string;
+    if (gameMode === 'online') {
+      const mine = mySeatColor();
+      if (!mine) main = L('onlineSpectating');
+      else if (!onlinePlaying()) main = online?.table?.seats.white && online?.table?.seats.black
+        ? L('onlineWaitingStart') : L('waiting');
+      else main = game.turn() === mine ? L('yourTurn') : L('onlineOpponentTurn');
+    } else if (gameMode === 'bot') {
+      main = game.turn() === humanColor ? L('yourTurn') : L('botThinking');
+    } else {
+      main = game.turn() === 'w' ? L('whiteToMove') : L('blackToMove');
+    }
+    if (game.isCheck()) main += ` — ${L('check')}`;
+    statusEl.textContent = main;
+    const op = openingFor(game.history());
+    openingEl.textContent = op
+      ? `${settings.lang === 'ar' ? op.nameAr : op.nameEn} · ${op.eco}`
+      : `${tcLabel(gameTc)}`;
+  }
+  const hist = game.history();
+  const glyphFor = (san: string, color: Color): string => {
+    const letter = san.startsWith('O') ? 'k' : san[0].toLowerCase();
+    const type = (['k', 'q', 'r', 'b', 'n'].includes(letter) ? letter : 'p') as PieceSymbol;
+    return svgPiece(color, type);
+  };
+  movesEl.innerHTML = hist.map((san, i) => {
+    const color: Color = i % 2 === 0 ? 'w' : 'b';
+    const num = i % 2 === 0 ? `<span class="ms-num">${i / 2 + 1}.</span>` : '';
+    const cur = i === hist.length - 1 ? ' cur' : '';
+    return `<span class="ms-move${cur}">${num}<span class="ms-piece" aria-hidden="true">${glyphFor(san, color)}</span>${esc(san)}</span>`;
+  }).join('');
+  movesEl.scrollLeft = movesEl.scrollWidth;
+  const drawBtn = document.querySelector<HTMLButtonElement>('#btn-draw');
+  const resignBtn = document.querySelector<HTMLButtonElement>('#btn-resign');
+  const started = isOnline()
+    ? !!mySeatColor() && onlinePlaying() && !gameOver
+    : hist.length > 0 && !gameOver;
+  if (drawBtn) drawBtn.disabled = !started;
+  if (resignBtn) resignBtn.disabled = !started;
+  const full = document.querySelector<HTMLElement>('#strip-moves-full');
+  if (full && stripExpanded) renderMovesInto(full);
+}
+
+function renderMovesInto(container: HTMLElement): void {
+  const hist = game.history();
+  if (hist.length === 0) {
+    container.innerHTML = `<div class="empty">${esc(L('noMovesYet'))}</div>`;
+    return;
+  }
+  let rows = '';
+  for (let i = 0; i < hist.length; i += 2) {
+    const curW = i === hist.length - 1 ? ' class="cur"' : '';
+    const curB = i + 1 === hist.length - 1 ? ' class="cur"' : '';
+    rows += `<tr><td class="num">${i / 2 + 1}.</td><td${curW}>${esc(hist[i])}</td><td${curB}>${esc(hist[i + 1] ?? '')}</td></tr>`;
+  }
+  container.innerHTML = `<table>${rows}</table>`;
+  container.scrollTop = container.scrollHeight;
+}
+
+function renderEval(): void {
+  const bar = document.querySelector<HTMLElement>('#eval-bar');
+  const fill = document.querySelector<HTMLElement>('#eval-white');
+  const num = document.querySelector<HTMLElement>('#eval-num');
+  if (!bar || !fill || !num) return;
+  bar.hidden = !settings.evalBar || isOnline();
+  if (!settings.evalBar || isOnline()) return;
+  let cp = evaluateFen(game.fen());
+  if (game.isCheckmate()) cp = game.turn() === 'w' ? -100_000 : 100_000;
+  else if (game.isDraw() || game.isStalemate()) cp = 0;
+  const winPct = 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1);
+  fill.style.height = `${winPct.toFixed(1)}%`;
+  fill.style.top = orientation === 'w' ? 'auto' : '0';
+  fill.style.bottom = orientation === 'w' ? '0' : 'auto';
+  num.textContent = Math.abs(cp) >= 100_000 ? '#' : `${cp >= 0 ? '+' : ''}${(cp / 100).toFixed(1)}`;
+  bar.setAttribute('aria-valuenow', String(Math.round(winPct)));
+  bar.title = `${L('evalLabel')}: ${num.textContent} — ${L('evalNote')}`;
+}
+
+function renderAll(): void {
+  renderOnlineBanner();
+  renderVoiceButton();
+  renderBoard();
+  renderBars();
+  renderStatus();
+  renderEval();
+  const movesEl = document.querySelector<HTMLElement>('#moves-list');
+  if (movesEl) renderMovesInto(movesEl);
+}
+
+/* ---------------- hint / zen ---------------- */
+function showHint(): void {
+  if (!settings.hint) { toast(L('hintNone')); return; }
+  if (isOnline()) { toast(L('hintNone')); return; }
+  if (gameOver || !isHumanTurn()) { toast(L('hintNone')); return; }
+  const best = bestMove(game.fen());
+  if (!best) { toast(L('hintNone')); return; }
+  hintMove = { from: best.from, to: best.to };
+  const san = new Chess(game.fen()).move({
+    from: best.from, to: best.to, promotion: best.promotion,
+  }).san;
+  playSound('select');
+  toast(`${L('hintIs')}: ${san} — ${L('evalNote')}`);
+  renderBoard();
+}
+
+function setZen(on: boolean): void {
+  zenMode = on;
+  document.body.classList.toggle('zen', on);
+  const exit = document.querySelector<HTMLButtonElement>('#btn-zen-exit');
+  if (exit) exit.hidden = !on;
+  const zenBtn = document.querySelector<HTMLButtonElement>('#btn-zen');
+  if (zenBtn) zenBtn.setAttribute('aria-pressed', String(on));
+  if (on) window.scrollTo({ top: 0 });
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (menuOpen) {
+    menuOpen = false;
+    const menu = document.querySelector<HTMLElement>('#more-menu');
+    if (menu) menu.hidden = true;
+    document.querySelector('#btn-more')?.setAttribute('aria-expanded', 'false');
+    return;
+  }
+  if (activeTab === 'chat') { showGame(); return; }
+  if (zenMode) { setZen(false); return; }
+  if (premove || premoveSelected) {
+    clearPremove(true);
+    renderBoard();
+  } else if (hintMove) {
+    hintMove = null;
+    renderBoard();
+  }
+});
+
+/* ---------------- PGN + share card ---------------- */
+function pgnText(): string {
+  if (isOnline() && online?.serverPgn) return online.serverPgn;
+  const white = isOnline() ? (online?.table?.seats.white?.name ?? L('playerWhite'))
+    : gameMode === 'local' ? L('playerWhite')
+    : humanColor === 'w' ? displayName() : botDisplayName();
+  const black = isOnline() ? (online?.table?.seats.black?.name ?? L('playerBlack'))
+    : gameMode === 'local' ? L('playerBlack')
+    : humanColor === 'b' ? displayName() : botDisplayName();
+  const op = openingFor(game.history());
+  const headers = [
+    `[Event "${BRAND.nameEn}"]`,
+    `[Date "${new Date().toISOString().slice(0, 10)}"]`,
+    `[White "${white.replace(/"/g, '')}"]`,
+    `[Black "${black.replace(/"/g, '')}"]`,
+    `[Result "${endResult}"]`,
+    ...(op ? [`[ECO "${op.eco}"]`, `[Opening "${op.nameEn}"]`] : []),
+  ].join('\n');
+  // chess.js pgn() carries its own default headers + result token — strip both
+  const body = game.pgn()
+    .replace(/^\[.*\]\s*$/gm, '')
+    .replace(/(?:\s|^)(?:1-0|0-1|1\/2-1\/2|\*)\s*$/, '')
+    .trim();
+  return `${headers}\n\n${body}${body ? ' ' : ''}${endResult}\n`;
+}
+
+async function copyPgn(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(pgnText());
+    toast(L('pgnCopied'));
+  } catch {
+    toast(L('shareFailed'));
+  }
+}
+
+function svgImage(svg: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  });
+}
+
+/** Canvas game card (PNG): final board with our SVG pieces + result/opening. */
+async function shareGameCard(): Promise<void> {
+  const W = 1200;
+  const H = 630;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) { await copyPgn(); return; }
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#262421');
+  grad.addColorStop(1, '#161512');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#c9a24b';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(18, 18, W - 36, H - 36);
+
+  // board (orientation as on screen)
+  const bs = 510;
+  const bx = settings.lang === 'ar' ? W - bs - 60 : 60;
+  const by = 60;
+  const sq = bs / 8;
+  const lightSq = settings.style === 'desert' ? '#e8d5ae' : settings.style === 'majlis' ? '#efe3c2' : '#f0dcba';
+  const darkSq = settings.style === 'desert' ? '#5b4a8a' : settings.style === 'majlis' ? '#1d6a4f' : '#a9714a';
+  const images = new Map<string, HTMLImageElement>();
+  await Promise.all((['w', 'b'] as Color[]).flatMap((c) =>
+    (['k', 'q', 'r', 'b', 'n', 'p'] as PieceSymbol[]).map(async (t) => {
+      images.set(`${c}${t}`, await svgImage(svgPiece(c, t)));
+    })));
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
+      const square = xySquare(col, row);
+      const file = square.charCodeAt(0) - 97;
+      const rank = square.charCodeAt(1) - 49;
+      ctx.fillStyle = (file + rank) % 2 === 1 ? lightSq : darkSq;
+      ctx.fillRect(bx + col * sq, by + row * sq, sq, sq);
+      const piece = game.get(square);
+      if (piece) {
+        const img = images.get(`${piece.color}${piece.type}`);
+        if (img) ctx.drawImage(img, bx + col * sq + 3, by + row * sq + 3, sq - 6, sq - 6);
+      }
+    }
+  }
+  ctx.strokeStyle = '#c9a24b';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(bx, by, bs, bs);
+
+  // text block on the opposite side
+  const tx = settings.lang === 'ar' ? W - bs - 110 : bs + 110;
+  ctx.fillStyle = '#ece9e2';
+  ctx.textAlign = settings.lang === 'ar' ? 'right' : 'left';
+  ctx.direction = settings.lang === 'ar' ? 'rtl' : 'ltr';
+  ctx.font = '800 54px system-ui, sans-serif';
+  ctx.fillText(L('appName'), tx, 140, 500);
+  ctx.font = '700 34px system-ui, sans-serif';
+  ctx.fillStyle = '#e3c878';
+  const headline = gameOver ? endHeadline : `${tcLabel(gameTc)} · ${gameMode === 'bot' ? botDisplayName() : gameMode === 'online' ? L('tables') : L('modeLocal')}`;
+  ctx.fillText(headline, tx, 205, 500);
+  ctx.fillStyle = '#ece9e2';
+  ctx.font = '600 30px system-ui, sans-serif';
+  const op = openingFor(game.history());
+  let y = 265;
+  if (op) {
+    ctx.fillText(`${L('opening')}: ${settings.lang === 'ar' ? op.nameAr : op.nameEn} · ${op.eco}`, tx, y, 500);
+    y += 52;
+  }
+  ctx.fillText(`${Math.ceil(game.history().length / 2)} ${L('movesCount')} · ${endResult}`, tx, y, 500);
+  y += 52;
+  ctx.font = '500 25px system-ui, sans-serif';
+  ctx.fillStyle = '#b3aea4';
+  const firstMoves = game.history().slice(0, 12).join(' ');
+  if (firstMoves) ctx.fillText(firstMoves, tx, y, 500);
+
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) { await copyPgn(); return; }
+  const file = new File([blob], 'keshat-game.png', { type: 'image/png' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: L('appName') });
+      return;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'keshat-game.png';
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  toast(L('cardDownloaded'));
+}
+
+/* ---------------- invite ---------------- */
+async function invite(): Promise<void> {
+  if (isOnline() && online) {
+    const url = inviteUrl(online.code);
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: L('appName'), text: inviteShareText(online.code), url });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(inviteShareText(online.code));
+      toast(L('onlineLinkCopied'));
+    } catch {
+      toast(L('shareFailed'));
+    }
+    return;
+  }
+  const url = window.location.href;
+  const text = `${L('inviteText')} ${url}`;
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: L('appName'), text: L('inviteText'), url });
+      return;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+    }
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(L('copied'));
+  } catch {
+    toast(L('shareFailed'));
+  }
+}
+
+/* ---------------- online engine ---------------- */
+
+interface TablesUiState {
+  status: 'idle' | 'loading' | 'ready' | 'offline' | 'error';
+  list: TableSummary[];
+  lastFetchAt: number;
+  busy: boolean;
+}
+const tablesUi: TablesUiState = { status: 'idle', list: [], lastFetchAt: 0, busy: false };
+const tableForm: {
+  tcIndex: number; rated: boolean;
+  visibility: 'public' | 'private'; seat: SeatColor | 'random';
+} = { tcIndex: settings.tcIndex, rated: true, visibility: 'public', seat: 'white' };
+let joinCodeDraft = '';
+
+function tcFromMs(initialMs: number, incrementMs: number): string {
+  if (!initialMs) return L('noClock');
+  const minutes = initialMs / 60_000;
+  const inc = Math.round(incrementMs / 1000);
+  const base = Number.isInteger(minutes) ? String(minutes) : minutes.toFixed(1);
+  return inc > 0 ? `${base}+${inc}` : `${base} ${L('minutes')}`;
+}
+
+/** REST table shapes carry boolean seats; snapshot seats are players. */
+function normalizeTable(table: TableInfo | null | undefined): TableInfo | null {
+  if (!table) return null;
+  const seat = (v: unknown): OnlinePlayer | null =>
+    v && typeof v === 'object' && 'name' in (v as Record<string, unknown>)
+      ? (v as OnlinePlayer) : null;
+  return {
+    ...table,
+    seats: { white: seat(table.seats?.white), black: seat(table.seats?.black) },
+  };
+}
+
+function normalizeSeatSet(value: unknown): Set<SeatColor> {
+  const out = new Set<SeatColor>();
+  if (Array.isArray(value)) {
+    for (const v of value) if (v === 'white' || v === 'black') out.add(v);
+  } else if (value && typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    if (rec.white) out.add('white');
+    if (rec.black) out.add('black');
+  } else if (value === 'white' || value === 'black') {
+    out.add(value);
+  }
+  return out;
+}
+
+function reasonLabel(reason: string): string {
+  switch ((reason || '').toLowerCase()) {
+    case 'checkmate': return L('reasonCheckmate');
+    case 'resignation': case 'resign': return L('reasonResignation');
+    case 'timeout': case 'flag': case 'flag_fall': return L('reasonTimeout');
+    case 'stalemate': return L('reasonStalemate');
+    case 'draw_agreed': case 'draw_agreement': case 'agreement': return L('reasonDrawAgreed');
+    case 'insufficient_material': case 'fifty_move': case 'fifty_move_rule':
+    case 'threefold_repetition': case 'timeout_vs_insufficient_material':
+      return L('reasonDrawRules');
+    case 'abandoned': case 'abandon': return L('reasonAbandoned');
+    case 'abort': case 'aborted': return L('reasonAborted');
+    default: return L('gameOver');
+  }
+}
+
+function onlineClocksNow(): Record<Color, number> | null {
+  if (!online) return clocks;
+  if (online.pendingMove?.frozenClocks) return { ...online.pendingMove.frozenClocks };
+  const tc = online.table?.timeControl;
+  if (tc && !tc.initialMs) return null; // untimed table
+  const clock = online.game?.clock;
+  if (!clock) {
+    const initial = tc?.initialMs ?? 0;
+    if (!initial) return clocks;
+    return { w: initial, b: initial };
+  }
+  const out: Record<Color, number> = { w: clock.whiteMs, b: clock.blackMs };
+  if (clock.running && clock.lastMoveAtMs && !gameOver) {
+    const serverNow = Date.now() + online.serverOffsetMs;
+    const elapsed = Math.max(0, serverNow - clock.lastMoveAtMs);
+    const side = seatToColor(clock.running);
+    out[side] = Math.max(0, out[side] - elapsed);
+  }
+  return out;
+}
+
+/** Render the server's authoritative game; local chess.js is only a view. */
+function applyOnlineGame(g: OnlineGame): void {
+  if (!online) return;
+  online.game = g;
+  const replay = new Chess();
+  let ok = true;
+  for (const m of g.moves ?? []) {
+    try {
+      replay.move({ from: m.from, to: m.to, promotion: m.promotion as PieceSymbol | undefined });
+    } catch {
+      try { replay.move(m.san); } catch { ok = false; break; }
+    }
+  }
+  if (ok && replay.fen().split(' ')[0] === (g.fen ?? '').split(' ')[0]) {
+    game = replay;
+  } else {
+    try {
+      game = new Chess(g.fen);
+    } catch {
+      game = replay;
+    }
+  }
+  const last = (g.moves ?? [])[(g.moves ?? []).length - 1];
+  lastMove = last ? { from: last.from as Square, to: last.to as Square } : null;
+  const tc = online.table?.timeControl;
+  if (tc) {
+    gameTc = {
+      minutes: tc.initialMs ? tc.initialMs / 60_000 : null,
+      increment: Math.round((tc.incrementMs ?? 0) / 1000),
+    };
+  }
+  clocks = onlineClocksNow();
+  clockStarted = !!g.clock?.running;
+  lastTickAt = performance.now();
+  online.drawOfferBy = g.drawOfferBy ?? online.table?.drawOfferBy ?? online.drawOfferBy;
+  if (online.drawOfferBy && online.drawOfferBy !== (mySeatColor() ? colorToSeat(mySeatColor() as Color) : null)) {
+    online.drawOfferMine = false;
+  }
+  clearSelection();
+  clearPremove();
+  hintMove = null;
+}
+
+function maybeAutoReady(): void {
+  if (!online || online.readySent || online.status !== 'open') return;
+  if (!mySeatColor()) return;
+  const waiting = tableState() === 'waiting' || !online.game || online.game.status === 'waiting';
+  if (!waiting || gameOver) return;
+  online.readySent = true;
+  online.conn?.send('ready', {});
+}
+
+function finishOnlineGame(result: string, reason: string): void {
+  if (!online) return;
+  gameOver = true;
+  endResult = result || '*';
+  const winner: Color | null = result === '1-0' ? 'w' : result === '0-1' ? 'b' : null;
+  endWinner = winner;
+  const mine = mySeatColor();
+  endKind = winner === null ? 'draw' : mine ? (winner === mine ? 'win' : 'loss') : null;
+  endHeadline = winner === null ? L('draw')
+    : mine ? (winner === mine ? L('youWonBig') : L('youLostBig'))
+      : winner === 'w' ? L('whiteWins') : L('blackWins');
+  endReason = reasonLabel(reason);
+  endSub = online.table && !online.table.rated ? L('onlineCasualNoRating') : '';
+  online.drawOfferBy = null;
+  online.drawOfferMine = false;
+  online.readySent = false;
+  online.startedToastShown = false;
+  clearPremove();
+  clearSelection();
+  playSound('end');
+  stopVoice(true); // voice cleans up at game end; rejoin after a rematch
+  renderAll();
+  showResultDialog();
+}
+
+function refreshResultRematchButton(): void {
+  const btn = document.querySelector<HTMLButtonElement>('#result-rematch');
+  if (!btn || !online) return;
+  if (online.rematchMine) {
+    btn.disabled = true;
+    btn.textContent = L('onlineRematchWaiting');
+  } else if (online.rematchTheirs) {
+    btn.disabled = false;
+    btn.textContent = L('onlineRematchAccept');
+  }
+}
+
+function applyRatingsDelta(ratings: unknown): void {
+  if (!online || !ratings || typeof ratings !== 'object') return;
+  const mine = online.mySeat;
+  if (mine !== 'white' && mine !== 'black') return;
+  const entry = (ratings as Record<string, { before: number; after: number } | undefined>)[mine];
+  if (!entry || typeof entry.before !== 'number' || typeof entry.after !== 'number') return;
+  ratingDelta = { before: entry.before, after: entry.after };
+  const numEl = document.querySelector<HTMLElement>('#rr-num');
+  const deltaEl = document.querySelector<HTMLElement>('#rr-delta');
+  if (numEl) numEl.textContent = fmtNum(entry.after);
+  if (deltaEl) {
+    const d = entry.after - entry.before;
+    deltaEl.textContent = `${d > 0 ? '+' : d < 0 ? '−' : ''}${fmtNum(Math.abs(d))}`;
+    deltaEl.classList.toggle('up', d > 0);
+    deltaEl.classList.toggle('down', d < 0);
+  }
+}
+
+function pushOnlineChat(entry: OnlineChatEntry): void {
+  if (!online) return;
+  if (entry.from?.id && entry.from.id === online.myUserId) {
+    const optimistic = [...onlineChat].reverse()
+      .find((m) => m.pending && m.text === (entry.text ?? ''));
+    if (optimistic) {
+      optimistic.pending = false;
+      return; // server echo of our optimistic message
+    }
+  }
+  const msg: ChatMsg = {
+    from: entry.from?.id && entry.from.id === online.myUserId ? 'me' : 'them',
+    name: entry.from?.name ?? L('guest'),
+    text: entry.text ?? '',
+    country: entry.from?.country ?? '',
+  };
+  onlineChat.push(msg);
+  const log = document.querySelector<HTMLElement>('#chat-log[data-online="1"]');
+  if (log) {
+    log.insertAdjacentHTML('beforeend',
+      `<div class="msg ${msg.from}"><span class="from"><span dir="auto">${esc(msg.name)}</span>${flagHtml(msg.country, settings.lang)}</span>${esc(msg.text)}</div>`);
+    hydrateFlags(log);
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+function handleVoiceSignal(data: Record<string, unknown>): void {
+  if (!online) return;
+  const kind = data.kind as VoiceSignal['kind'];
+  const signal: VoiceSignal = { kind, payload: data.payload };
+  if (kind === 'mute') {
+    const payload = data.payload as { muted?: boolean } | undefined;
+    online.remoteMuted = payload?.muted === true;
+    if (online.voice?.active) void online.voice.handleSignal(signal);
+    updateVoiceStatusEl();
+    return;
+  }
+  if (online.voice?.active) {
+    void online.voice.handleSignal(signal);
+    return;
+  }
+  if (kind === 'offer' || kind === 'ice') {
+    // Peer joined voice before us: buffer (offer + ICE) so tapping the
+    // mic connects immediately, and tell the player plainly.
+    if (online.pendingVoiceSignals.length < 40) online.pendingVoiceSignals.push(signal);
+    if (!online.opponentVoiceWaiting && mySeatColor()) {
+      online.opponentVoiceWaiting = true;
+      toast(L('voicePeerJoined'));
+      renderOnlineBanner();
+      renderVoiceButton();
+      updateVoiceStatusEl();
+    }
+  } else if (kind === 'bye') {
+    if (online.opponentVoiceWaiting) toast(L('voicePeerLeft'));
+    online.pendingVoiceSignals = [];
+    online.opponentVoiceWaiting = false;
+    renderOnlineBanner();
+    renderVoiceButton();
+    updateVoiceStatusEl();
+  }
+}
+
+function handleOnlineEvent(state: OnlineState, type: string, data: Record<string, unknown>): void {
+  if (online !== state) return;
+  const serverTime = typeof data.serverTime === 'number' ? data.serverTime : null;
+  if (serverTime !== null) state.serverOffsetMs = serverTime - Date.now();
+
+  switch (type) {
+    case 'snapshot': {
+      state.table = normalizeTable(data.table as TableInfo) ?? state.table;
+      const you = data.you as { id?: string; userId?: string; seat: Seat } | undefined;
+      if (you) {
+        state.myUserId = you.id ?? you.userId ?? state.myUserId;
+        state.mySeat = you.seat ?? state.mySeat;
+      }
+      const mine = mySeatColor();
+      if (mine) {
+        humanColor = mine;
+        orientation = mine;
+      }
+      const g = (data.game as OnlineGame | null) ?? null;
+      if (g) applyOnlineGame(g);
+      else {
+        game = new Chess();
+        lastMove = null;
+        clocks = onlineClocksNow();
+      }
+      state.drawOfferBy = state.table?.drawOfferBy ?? g?.drawOfferBy ?? null;
+      const rematch = normalizeSeatSet(state.table?.rematch ?? g?.rematchOfferBy);
+      if (mine) {
+        state.rematchMine = rematch.has(colorToSeat(mine));
+        state.rematchTheirs = [...rematch].some((seat) => seat !== colorToSeat(mine));
+      }
+      onlineChat.length = 0;
+      for (const entry of (data.chat as OnlineChatEntry[] | undefined) ?? []) {
+        onlineChat.push({
+          from: entry.from?.id === state.myUserId ? 'me' : 'them',
+          name: entry.from?.name ?? L('guest'),
+          text: entry.text ?? '',
+          country: entry.from?.country ?? '',
+        });
+      }
+      const finished = tableState() === 'finished' || g?.status === 'finished';
+      if (finished && !gameOver) {
+        const resultObj = g?.result as { winner?: SeatColor | null; reason?: string } | null;
+        const result = resultObj?.winner === 'white' ? '1-0'
+          : resultObj?.winner === 'black' ? '0-1' : '1/2-1/2';
+        finishOnlineGame(result, resultObj?.reason ?? '');
+      } else if (!finished) {
+        if (gameOver) closeResultDialog(); // rematch / fresh game at this table
+        gameOver = false;
+        endHeadline = '';
+        ratingDelta = null;
+        state.serverPgn = null;
+      }
+      maybeAutoReady();
+      renderBoard(true);
+      renderAll();
+      if (activeTab === 'chat' || activeTab === 'tables') renderTab();
+      break;
+    }
+    case 'presence': {
+      if (data.table) state.table = normalizeTable(data.table as TableInfo);
+      const seat = data.seat as Seat | undefined;
+      const player = (data.player ?? data.user) as OnlinePlayer | undefined;
+      if (state.table && (seat === 'white' || seat === 'black')) {
+        if (player) state.table.seats[seat] = player;
+        else if (state.table.seats[seat] && typeof data.connected === 'boolean') {
+          (state.table.seats[seat] as OnlinePlayer).connected = data.connected;
+        }
+      }
+      if (typeof data.spectators === 'number' && state.table) {
+        state.table.spectators = data.spectators;
+      }
+      maybeAutoReady();
+      // Voice offer may have been dropped before the opponent connected.
+      if (state.voice?.active && state.voiceState !== 'connected') state.voice.resendOffer();
+      renderBars();
+      renderStatus();
+      renderOnlineBanner();
+      break;
+    }
+    case 'game_started': {
+      if (data.table) state.table = normalizeTable(data.table as TableInfo);
+      else if (state.table) state.table.state = 'playing';
+      // Rematch swaps seats server-side: re-derive our seat by identity.
+      if (state.table && state.myUserId) {
+        if (state.table.seats.white?.id === state.myUserId) state.mySeat = 'white';
+        else if (state.table.seats.black?.id === state.myUserId) state.mySeat = 'black';
+        const mineNow = mySeatColor();
+        if (mineNow) { humanColor = mineNow; orientation = mineNow; }
+      }
+      gameOver = false;
+      endHeadline = '';
+      ratingDelta = null;
+      state.serverPgn = null;
+      state.rematchMine = false;
+      state.rematchTheirs = false;
+      state.drawOfferBy = null;
+      state.drawOfferMine = false;
+      state.readySent = false;
+      closeResultDialog();
+      if (data.game) {
+        applyOnlineGame(data.game as OnlineGame);
+        renderBoard(true);
+      } else {
+        state.conn?.send('reconnect', { lastSeenSeq: 0 });
+      }
+      if (!state.startedToastShown) {
+        state.startedToastShown = true;
+        toast(L('onlineGameStarted'));
+      }
+      renderAll();
+      break;
+    }
+    case 'move_applied': {
+      state.pendingMove = null;
+      if (data.table) state.table = normalizeTable(data.table as TableInfo);
+      if (data.drawDeclined) {
+        state.drawOfferBy = null;
+        state.drawOfferMine = false;
+      }
+      if (data.game) applyOnlineGame(data.game as OnlineGame);
+      else if (data.clocks && state.game) {
+        const c = data.clocks as Record<string, unknown>;
+        state.game.clock = {
+          whiteMs: Number(c.whiteMs ?? state.game.clock.whiteMs),
+          blackMs: Number(c.blackMs ?? state.game.clock.blackMs),
+          lastMoveAtMs: typeof c.lastMoveAtMs === 'number' ? c.lastMoveAtMs : serverTime,
+          running: (c.running as SeatColor | null) ?? state.game.turn,
+        };
+        clocks = onlineClocksNow();
+      }
+      const move = data.move as { san?: string } | undefined;
+      const san = move?.san ?? state.game?.moves[state.game.moves.length - 1]?.san ?? '';
+      if (san.includes('#') || san.includes('+')) playSound(san.includes('#') ? 'end' : 'check');
+      else if (san.includes('x')) playSound('capture');
+      else playSound('move');
+      renderAll();
+      break;
+    }
+    case 'clock_sync': {
+      if (data.table) state.table = normalizeTable(data.table as TableInfo);
+      if (data.game) applyOnlineGame(data.game as OnlineGame);
+      const c = data.clocks as Record<string, unknown> | undefined;
+      if (c && state.game) {
+        state.game.clock = {
+          whiteMs: Number(c.whiteMs ?? state.game.clock.whiteMs),
+          blackMs: Number(c.blackMs ?? state.game.clock.blackMs),
+          lastMoveAtMs: typeof c.lastMoveAtMs === 'number' ? c.lastMoveAtMs : serverTime,
+          running: (c.running as SeatColor | null) ?? state.game.clock.running,
+        };
+        clocks = onlineClocksNow();
+        renderClocks();
+      }
+      break;
+    }
+    case 'draw_offered': {
+      if (data.table) state.table = normalizeTable(data.table as TableInfo);
+      const by = data.by as SeatColor | undefined;
+      if (by) state.drawOfferBy = by;
+      const mine = mySeatColor();
+      if (by && mine && by !== colorToSeat(mine)) toast(L('onlineDrawOfferedYou'));
+      if (by && mine && by === colorToSeat(mine)) state.drawOfferMine = true;
+      renderOnlineBanner();
+      break;
+    }
+    case 'draw_declined': {
+      const wasMine = state.drawOfferMine;
+      state.drawOfferBy = null;
+      state.drawOfferMine = false;
+      if (wasMine) toast(L('onlineDrawDeclinedByOpponent'));
+      renderOnlineBanner();
+      break;
+    }
+    case 'takeback_offered': {
+      const by = data.by as SeatColor | undefined;
+      const mine = mySeatColor();
+      if (by && mine && by !== colorToSeat(mine) && !gameOver) {
+        void confirmModal(L('takebackAsk'), L('allow'), L('refuse')).then((ok) => {
+          state.conn?.send(ok ? 'takeback_accept' : 'takeback_decline', {});
+        });
+      }
+      break;
+    }
+    case 'takeback_accepted': {
+      takebackPending = false;
+      if (data.table) state.table = normalizeTable(data.table as TableInfo);
+      if (data.game) applyOnlineGame(data.game as OnlineGame);
+      else state.conn?.send('reconnect', { lastSeenSeq: 0 });
+      clearPremove();
+      clearSelection();
+      renderBoard(true);
+      renderAll();
+      toast(L('takebackDone'));
+      break;
+    }
+    case 'takeback_declined': {
+      const wasMine = takebackPending;
+      takebackPending = false;
+      if (wasMine) toast(L('takebackDeclined'));
+      break;
+    }
+    case 'takeback_expired': {
+      takebackPending = false;
+      break;
+    }
+    case 'rematch_offered': {
+      if (data.table) state.table = normalizeTable(data.table as TableInfo);
+      const by = data.by as SeatColor | undefined;
+      const mine = mySeatColor();
+      if (by && mine && by === colorToSeat(mine)) state.rematchMine = true;
+      else {
+        state.rematchTheirs = true;
+        toast(L('onlineRematchOffered'));
+      }
+      refreshResultRematchButton();
+      renderOnlineBanner();
+      break;
+    }
+    case 'game_over': {
+      if (data.table) state.table = normalizeTable(data.table as TableInfo);
+      if (data.game) applyOnlineGame(data.game as OnlineGame);
+      if (typeof data.pgn === 'string') state.serverPgn = data.pgn;
+      state.rematchMine = false;
+      state.rematchTheirs = false;
+      applyRatingsDelta(data.ratings); // before the dialog renders its rating
+      finishOnlineGame(String(data.result ?? '*'), String(data.reason ?? ''));
+      break;
+    }
+    case 'ratings_updated': {
+      applyRatingsDelta(data.ratings ?? data);
+      break;
+    }
+    case 'chat': {
+      pushOnlineChat(data as unknown as OnlineChatEntry);
+      break;
+    }
+    case 'voice_signal': {
+      handleVoiceSignal(data);
+      break;
+    }
+    case 'pong': {
+      break; // serverOffsetMs already refreshed above
+    }
+    case 'error': {
+      const code = String(data.code ?? '');
+      const refId = typeof data.refId === 'string' ? data.refId : null;
+      if (state.pendingMove && (refId === state.pendingMove.id
+        || code === 'illegal_move' || code === 'not_your_turn')) {
+        state.pendingMove = null;
+        if (state.game) applyOnlineGame(state.game); // rollback optimistic move
+        playSound('illegal');
+        toast(L('onlineMoveRejected'));
+        renderAll();
+      } else if (code === 'opponent_not_connected' || code === 'not_seated') {
+        // Voice relay before the opponent arrives / spectator voice:
+        // already explained in the UI, never toast-spam it.
+      } else if (code === 'table_closed') {
+        state.status = 'failed';
+        state.failReason = 'generic';
+        renderOnlineBanner();
+      } else if (code === 'not_your_turn') {
+        toast(L('onlineNotYourTurn'));
+      } else if (code.startsWith('takeback') || code === 'draw_cooldown' || code === 'rate_limited') {
+        takebackPending = false;
+        state.drawOfferMine = false;
+        toast(L('onlineErrorGeneric'));
+        renderOnlineBanner();
+      } else if (code) {
+        toast(L('onlineErrorGeneric'));
+      }
+      break;
+    }
+    default:
+      break; // unknown additive events are ignored (protocol v1)
+  }
+}
+
+function doOnlineMove(from: Square, to: Square, promotion?: PieceSymbol): void {
+  if (!online) return;
+  if (!online.conn?.isOpen) {
+    toast(L('onlineReconnecting'));
+    return;
+  }
+  let move: Move;
+  try {
+    move = game.move({ from, to, promotion });
+  } catch {
+    playSound('illegal');
+    clearSelection();
+    renderBoard();
+    return;
+  }
+  // Optimistic: show it now, freeze clocks, server echo confirms.
+  online.pendingMove = { id: '', frozenClocks: clocks ? { ...clocks } : null };
+  const id = online.conn.send('move', {
+    from, to, ...(promotion ? { promotion } : {}),
+  });
+  online.pendingMove.id = id;
+  lastMove = { from: move.from, to: move.to };
+  clearSelection();
+  if (game.isCheck()) playSound('check');
+  else if (move.captured) playSound('capture');
+  else playSound('move');
+  renderAll();
+}
+
+function setTableUrlParam(code: string | null): void {
+  try {
+    const url = new URL(window.location.href);
+    if (code) url.searchParams.set('table', code);
+    else url.searchParams.delete('table');
+    window.history.replaceState(null, '', url.toString());
+  } catch { /* URL API unavailable — refresh-rejoin just won't happen */ }
+}
+
+async function ensureOnlineGuest() {
+  return ensureGuest(displayName(), profile?.country ?? '');
+}
+
+/**
+ * Join a table (invite link, lobby, create, quick match). Seat 'auto'
+ * takes a free seat, else spectates. The ?table=CODE param stays in
+ * the URL so a refresh rejoins the same seat.
+ */
+async function joinOnlineTable(code: string, desired: Seat | 'auto'): Promise<void> {
+  const cleanCode = code.trim();
+  if (!cleanCode) return;
+  if (online) leaveOnlineTable(false);
+  if (botTimer) { window.clearTimeout(botTimer); botTimer = null; }
+  stopMic();
+
+  const state: OnlineState = {
+    code: cleanCode,
+    conn: null,
+    status: 'connecting',
+    failReason: null,
+    table: null,
+    game: null,
+    mySeat: desired === 'auto' ? null : desired,
+    myUserId: storedUser()?.id ?? null,
+    serverOffsetMs: 0,
+    drawOfferBy: null,
+    drawOfferMine: false,
+    rematchMine: false,
+    rematchTheirs: false,
+    readySent: false,
+    startedToastShown: false,
+    pendingMove: null,
+    serverPgn: null,
+    voice: null,
+    voiceState: 'idle',
+    voiceFailure: null,
+    voiceMuted: false,
+    remoteMuted: false,
+    opponentVoiceWaiting: false,
+    pendingVoiceSignals: [],
+    speakingSelf: false,
+    speakingRemote: false,
+  };
+  online = state;
+  gameMode = 'online';
+  game = new Chess();
+  gameOver = false;
+  endHeadline = '';
+  ratingDelta = null;
+  recorded = false;
+  lastMove = null;
+  clocks = null;
+  clockStarted = false;
+  onlineChat.length = 0;
+  clearSelection();
+  clearPremove();
+  closeResultDialog();
+  setTableUrlParam(cleanCode);
+  showGame();
+  renderBoard(true);
+  renderAll();
+  window.scrollTo({ top: 0 });
+
+  let seat: Seat = desired === 'auto' ? 'white' : desired;
+  try {
+    const user = await ensureOnlineGuest();
+    if (online !== state) return;
+    state.myUserId = user.id;
+    // Resolve the seat from the table itself when we can: our own seat
+    // if the server already seated us (create/quickmatch), else a free
+    // seat for 'auto', else spectator.
+    try {
+      const table = await getTable(cleanCode);
+      if (online !== state) return;
+      state.table = normalizeTable(table);
+      const rawSeats = (table.seats ?? { white: null, black: null }) as
+        Record<SeatColor, unknown>;
+      const seatId = (v: unknown): string | null =>
+        v && typeof v === 'object' && 'id' in (v as Record<string, unknown>)
+          ? String((v as Record<string, unknown>).id) : null;
+      if (seatId(rawSeats.white) === user.id) seat = 'white';
+      else if (seatId(rawSeats.black) === user.id) seat = 'black';
+      else if (desired === 'auto') {
+        seat = !rawSeats.white ? 'white' : !rawSeats.black ? 'black' : 'spectator';
+      } else if ((desired === 'white' || desired === 'black') && rawSeats[desired]) {
+        seat = 'spectator';
+      }
+    } catch (err) {
+      if (err instanceof OnlineError && err.offline) throw err;
+      if (err instanceof OnlineError && err.status === 404) throw err;
+      // Other detail errors: still try the socket; snapshot decides.
+    }
+  } catch (err) {
+    if (online !== state) return;
+    state.status = 'failed';
+    state.failReason = err instanceof OnlineError && err.offline ? 'offline' : 'generic';
+    toast(state.failReason === 'offline' ? L('onlineOffline') : L('onlineFailed'));
+    renderAll();
+    return;
+  }
+
+  state.mySeat = seat;
+  const mine = mySeatColor();
+  if (mine) {
+    humanColor = mine;
+    orientation = mine;
+  }
+  const conn = new TableConnection(cleanCode, seat, {
+    onEvent: (type, data) => handleOnlineEvent(state, type, data),
+    onStatus: (status, detail) => {
+      if (online !== state) return;
+      state.status = status;
+      if (status === 'open') {
+        state.readySent = false; // snapshot/replay will re-ready us
+        maybeAutoReady();
+      }
+      if (status === 'failed') {
+        state.failReason = detail?.code === 4000 ? 'replaced' : 'generic';
+      }
+      renderOnlineBanner();
+      renderStatus();
+    },
+  });
+  state.conn = conn;
+  conn.connect();
+  renderAll();
+}
+
+function leaveOnlineTable(startBot: boolean): void {
+  const state = online;
+  if (!state) return;
+  online = null;
+  stopVoiceOn(state);
+  state.conn?.close();
+  onlineChat.length = 0;
+  setTableUrlParam(null);
+  gameMode = settings.mode;
+  if (startBot) {
+    startGame();
+    toast(L('localGameNote'));
+  }
+}
+
+async function createOnlineTable(): Promise<void> {
+  if (tablesUi.busy) return;
+  tablesUi.busy = true;
+  renderTab();
+  try {
+    await ensureOnlineGuest();
+    const preset = TC_PRESETS[tableForm.tcIndex];
+    const { code, table } = await createTable({
+      initialMs: preset.minutes === null ? null : preset.minutes * 60_000,
+      incrementMs: preset.increment * 1000,
+      rated: preset.minutes === null ? false : tableForm.rated,
+      visibility: tableForm.visibility,
+      seat: tableForm.seat,
+    });
+    toast(L('createTableNote'));
+    await joinOnlineTable(code, table.seat ?? (tableForm.seat === 'random' ? 'auto' : tableForm.seat));
+  } catch (err) {
+    toast(err instanceof OnlineError && err.offline ? L('onlineOffline') : L('onlineErrorGeneric'));
+  } finally {
+    tablesUi.busy = false;
+    if (activeTab === 'tables') renderTab();
+  }
+}
+
+async function quickOnlineMatch(): Promise<void> {
+  if (tablesUi.busy) return;
+  tablesUi.busy = true;
+  renderTab();
+  try {
+    const preset = TC_PRESETS[tableForm.tcIndex];
+    if (preset.minutes === null) {
+      toast(L('onlineQuickNeedsClock'));
+      goTab('tables');
+      return;
+    }
+    await ensureOnlineGuest();
+    const { code, seat } = await quickMatch({
+      initialMs: preset.minutes * 60_000,
+      incrementMs: preset.increment * 1000,
+      rated: tableForm.rated,
+    });
+    await joinOnlineTable(code, seat ?? 'auto');
+  } catch (err) {
+    toast(err instanceof OnlineError && err.offline ? L('onlineOffline') : L('onlineErrorGeneric'));
+  } finally {
+    tablesUi.busy = false;
+    if (activeTab === 'tables') renderTab();
+  }
+}
+
+async function fetchTables(force = false): Promise<void> {
+  if (tablesUi.status === 'loading') return;
+  if (!force && tablesUi.status !== 'idle' && Date.now() - tablesUi.lastFetchAt < 30_000) return;
+  tablesUi.status = 'loading';
+  tablesUi.lastFetchAt = Date.now();
+  if (activeTab === 'tables') renderTab();
+  try {
+    tablesUi.list = await listTables();
+    tablesUi.status = 'ready';
+  } catch (err) {
+    tablesUi.list = [];
+    tablesUi.status = err instanceof OnlineError && err.offline ? 'offline' : 'error';
+  }
+  if (activeTab === 'tables') renderTab();
+}
+
+/* ---------------- voice control ---------------- */
+
+function voiceStatusText(): string {
+  if (!isOnline() || !online) return L('voiceOfflineNote');
+  if (!mySeatColor()) return L('voiceSpectatorNote');
+  if (online.voiceState === 'failed') {
+    return online.voiceFailure === 'mic-denied' ? L('micDenied') : L('voiceFailedNetwork');
+  }
+  if (online.voiceState === 'requesting' || online.voiceState === 'connecting') {
+    return online.opponentVoiceWaiting ? L('voiceConnecting') : L('voiceWaitingPeer');
+  }
+  if (online.voiceState === 'connected') {
+    const parts = [L('voiceConnected')];
+    if (online.voiceMuted) parts.push(L('voiceYouMuted'));
+    if (online.remoteMuted) parts.push(L('voicePeerMuted'));
+    return parts.join(' ');
+  }
+  if (online.opponentVoiceWaiting) return L('voicePeerJoined');
+  return L('voiceIdleNote');
+}
+
+function updateVoiceStatusEl(): void {
+  const el = document.querySelector<HTMLElement>('#voice-status');
+  if (el) el.textContent = voiceStatusText();
+  const btn = document.querySelector<HTMLButtonElement>('#btn-voice-chat');
+  if (btn && online) {
+    btn.textContent = online.voice?.active
+      ? (online.voiceMuted ? L('voiceUnmute') : L('voiceMute'))
+      : L('voiceJoin');
+  }
+}
+
+function renderVoiceButton(): void {
+  const btn = document.querySelector<HTMLButtonElement>('#btn-voice');
+  if (!btn) return;
+  btn.classList.remove('voice-live', 'voice-muted', 'voice-waiting');
+  const setBtn = (muted: boolean, label: string): void => {
+    btn.innerHTML = `${muted ? ICONS.micOff : ICONS.mic}<span>${esc(label)}</span>`;
+    btn.setAttribute('aria-pressed', String(muted));
+  };
+  if (!isOnline() || !online) {
+    // Bot/local: pure in-place mute toggle — never navigates anywhere.
+    if (localVoiceMuted) btn.classList.add('voice-muted');
+    else btn.classList.add('voice-live');
+    setBtn(localVoiceMuted, localVoiceMuted ? L('voiceMutedLabel') : L('voiceTitle'));
+    btn.setAttribute('aria-label', localVoiceMuted ? L('voiceUnmute') : L('voiceMute'));
+    btn.title = L('voiceOfflineNote');
+    return;
+  }
+  if (!mySeatColor()) {
+    setBtn(false, L('voiceTitle'));
+    btn.setAttribute('aria-label', L('voiceSpectatorNote'));
+    btn.title = L('voiceSpectatorNote');
+    return;
+  }
+  if (online.voice?.active) {
+    if (online.voiceState === 'connected' && !online.voiceMuted) btn.classList.add('voice-live');
+    if (online.voiceMuted) btn.classList.add('voice-muted');
+    setBtn(online.voiceMuted, online.voiceMuted ? L('voiceMutedLabel') : L('voiceTitle'));
+  } else if (online.opponentVoiceWaiting) {
+    btn.classList.add('voice-waiting');
+    setBtn(false, L('voiceTitle'));
+  } else {
+    setBtn(false, L('voiceTitle'));
+  }
+  btn.setAttribute('aria-label', voiceStatusText());
+  btn.title = voiceStatusText();
+}
+function stopVoiceOn(state: OnlineState): void {
+  state.voice?.stop(true);
+  state.voice = null;
+  state.voiceState = 'idle';
+  state.voiceFailure = null;
+  state.voiceMuted = false;
+  state.speakingSelf = false;
+  state.speakingRemote = false;
+  state.pendingVoiceSignals = [];
+  state.opponentVoiceWaiting = false;
+}
+
+function stopVoice(sendBye: boolean): void {
+  if (!online) return;
+  const wasActive = !!online.voice?.active;
+  online.voice?.stop(sendBye);
+  online.voice = null;
+  online.voiceState = 'idle';
+  online.voiceFailure = null;
+  online.voiceMuted = false;
+  online.speakingSelf = false;
+  online.speakingRemote = false;
+  if (wasActive) {
+    renderBars();
+    renderVoiceButton();
+    updateVoiceStatusEl();
+    renderOnlineBanner();
+  }
+}
+
+function startVoice(): void {
+  if (!online || !mySeatColor()) return;
+  const state = online;
+  const buffered = state.pendingVoiceSignals;
+  state.pendingVoiceSignals = [];
+  state.opponentVoiceWaiting = false;
+  const call = new VoiceCall({
+    // Deterministic initiator: White offers, Black answers.
+    isInitiator: state.mySeat === 'white',
+    sendSignal: (signal) => {
+      state.conn?.send('voice_signal', { kind: signal.kind, payload: signal.payload ?? null });
+    },
+    onState: (voiceState, failure) => {
+      if (online !== state) return;
+      state.voiceState = voiceState;
+      state.voiceFailure = failure;
+      if (voiceState === 'failed') {
+        toast(failure === 'mic-denied' ? L('micDenied') : L('voiceFailedNetwork'));
+        state.voice = null;
+        state.voiceMuted = false;
+      } else if (voiceState === 'ended') {
+        toast(L('voicePeerLeft'));
+        state.voice = null;
+        state.voiceMuted = false;
+      } else if (voiceState === 'connected') {
+        toast(L('voiceConnected'));
+      }
+      renderVoiceButton();
+      updateVoiceStatusEl();
+      renderOnlineBanner();
+      renderBars();
+    },
+    onSpeaking: (self, remote) => {
+      if (online !== state) return;
+      state.speakingSelf = self;
+      state.speakingRemote = remote;
+      document.querySelectorAll<HTMLElement>('.player-bar[data-color]').forEach((bar) => {
+        const color = bar.dataset.color as Color;
+        const speaking = mySeatColor() === color ? self : remote;
+        bar.querySelector('.avatar')?.classList.toggle('speaking', speaking);
+      });
+    },
+    onRemoteMuted: (muted) => {
+      if (online !== state) return;
+      state.remoteMuted = muted;
+      updateVoiceStatusEl();
+    },
+  });
+  state.voice = call;
+  state.voiceMuted = false;
+  renderVoiceButton();
+  updateVoiceStatusEl();
+  void call.start(buffered);
+}
+
+function onVoiceButton(): void {
+  // One press toggles mute in place; this button NEVER opens another page.
+  if (!isOnline() || !online) {
+    localVoiceMuted = !localVoiceMuted;
+    renderVoiceButton();
+    toast(localVoiceMuted ? L('voiceYouMuted') : L('voiceOfflineNote'));
+    return;
+  }
+  if (!mySeatColor()) {
+    toast(L('voiceSpectatorNote'));
+    return;
+  }
+  if (online.voice?.active) {
+    online.voiceMuted = online.voice.toggleMuted();
+    renderVoiceButton();
+    updateVoiceStatusEl();
+    renderOnlineBanner();
+    return;
+  }
+  startVoice();
+}
+
+/* ---------------- online banner ---------------- */
+
+function inviteBoxHtml(code: string): string {
+  return `<div class="invite-box">
+    <div class="invite-code">${esc(L('onlineTableCode'))}: <strong dir="ltr">${esc(code)}</strong></div>
+    <div class="invite-link" dir="ltr">${esc(inviteUrl(code))}</div>
+    <div class="invite-actions">
+      <button class="btn small primary" data-banner="copy">${esc(L('onlineCopyLink'))}</button>
+      <a class="btn small" data-banner="whatsapp" href="${esc(whatsappShareUrl(code))}" target="_blank" rel="noopener">${esc(L('onlineWhatsApp'))}</a>
+      <button class="btn small" data-banner="share">${esc(L('onlineShare'))}</button>
+    </div>
+  </div>`;
+}
+
+function renderOnlineBanner(): void {
+  const banner = document.querySelector<HTMLElement>('#online-banner');
+  if (!banner) return;
+  if (!isOnline() || !online) {
+    banner.hidden = true;
+    banner.innerHTML = '';
+    return;
+  }
+  const state = online;
+  const mine = mySeatColor();
+  const oppSeat: SeatColor | null = mine ? (mine === 'w' ? 'black' : 'white') : null;
+  const opp = oppSeat ? state.table?.seats[oppSeat] : null;
+  let html = '';
+
+  if (state.status === 'failed') {
+    html = `<div class="banner-row banner-error">
+      <span>${esc(state.failReason === 'replaced' ? L('onlineReplaced')
+        : state.failReason === 'offline' ? L('onlineOffline') : L('onlineFailed'))}</span>
+      <button class="btn small" data-banner="retry">${esc(L('onlineRefresh'))}</button>
+      <button class="btn small primary" data-banner="leave">${esc(L('onlineLeave'))}</button>
+    </div>`;
+  } else if (state.status === 'connecting') {
+    html = `<div class="banner-row"><span class="conn-dot connecting"></span>${esc(L('onlineConnecting'))}</div>`;
+  } else if (state.status === 'reconnecting') {
+    html = `<div class="banner-row"><span class="conn-dot connecting"></span>${esc(L('onlineReconnecting'))}</div>`;
+  } else if (state.status === 'closed') {
+    html = `<div class="banner-row banner-error"><span class="conn-dot off"></span>
+      <span>${esc(L('onlineDisconnected'))}</span>
+      <button class="btn small" data-banner="leave">${esc(L('onlineLeave'))}</button></div>`;
+  } else if (state.drawOfferBy && mine && state.drawOfferBy !== colorToSeat(mine) && !gameOver) {
+    html = `<div class="banner-row banner-draw">
+      <span>${esc(L('onlineDrawOfferedYou'))}</span>
+      <button class="btn small primary" data-banner="draw-accept">${esc(L('onlineDrawAccept'))}</button>
+      <button class="btn small" data-banner="draw-decline">${esc(L('onlineDrawDecline'))}</button>
+    </div>`;
+  } else if (!mine && state.table) {
+    html = `<div class="banner-row"><span>${esc(L('onlineSpectating'))}</span>
+      <button class="btn small" data-banner="leave">${esc(L('onlineLeave'))}</button></div>`;
+  } else if (mine && !onlinePlaying() && !gameOver) {
+    const bothSeated = !!state.table?.seats.white && !!state.table?.seats.black;
+    html = `<div class="banner-waiting">
+      <div class="banner-row"><span class="conn-dot on"></span>
+        <strong>${esc(bothSeated ? L('onlineWaitingStart') : L('onlineWaitingOpponent'))}</strong></div>
+      ${bothSeated ? '' : inviteBoxHtml(state.code)}
+      <div class="banner-note">${esc(L('onlineYouAreReady'))}</div>
+      <div class="banner-row">
+        <button class="btn small" data-banner="leave">${esc(L('onlineLeave'))}</button>
+      </div>
+    </div>`;
+  } else if (gameOver && (state.rematchMine || state.rematchTheirs)) {
+    html = `<div class="banner-row">
+      <span>${esc(state.rematchMine ? L('onlineRematchWaiting') : L('onlineRematchOffered'))}</span>
+      ${state.rematchTheirs && !state.rematchMine
+        ? `<button class="btn small primary" data-banner="rematch">${esc(L('onlineRematchAccept'))}</button>` : ''}
+      <button class="btn small" data-banner="leave">${esc(L('onlineLeave'))}</button>
+    </div>`;
+  } else if (onlinePlaying() && opp && opp.connected === false) {
+    html = `<div class="banner-row"><span class="conn-dot off"></span>${esc(L('onlineOpponentDisconnected'))}</div>`;
+  } else if (state.opponentVoiceWaiting && mine) {
+    html = `<div class="banner-row"><span>${esc(L('voicePeerJoined'))}</span>
+      <button class="btn small primary" data-banner="voice">${esc(L('voiceJoin'))}</button></div>`;
+  }
+
+  banner.hidden = !html;
+  if (!html) {
+    banner.innerHTML = '';
+    return;
+  }
+  banner.innerHTML = html;
+  banner.querySelectorAll<HTMLElement>('[data-banner]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const action = el.dataset.banner;
+      if (action === 'leave') leaveOnlineTable(true);
+      else if (action === 'retry') void joinOnlineTable(state.code, state.mySeat ?? 'auto');
+      else if (action === 'copy') {
+        void navigator.clipboard?.writeText(inviteUrl(state.code))
+          .then(() => toast(L('onlineLinkCopied')))
+          .catch(() => toast(L('shareFailed')));
+      } else if (action === 'share') void invite();
+      else if (action === 'draw-accept') state.conn?.send('draw_accept', {});
+      else if (action === 'draw-decline') {
+        state.drawOfferBy = null;
+        state.conn?.send('draw_decline', {});
+        renderOnlineBanner();
+      } else if (action === 'rematch') {
+        state.rematchMine = true;
+        state.conn?.send('rematch', {});
+        refreshResultRematchButton();
+        renderOnlineBanner();
+      } else if (action === 'voice') onVoiceButton();
+    });
+  });
+}
+
+/* ---------------- side tabs ---------------- */
+function segButtons<T extends string>(
+  name: string, options: { value: T; label: string }[], current: T, ariaLabel?: string,
+): string {
+  return `<div class="seg" role="group" aria-label="${esc(ariaLabel ?? name)}">${options.map((o) =>
+    `<button class="btn small ${o.value === current ? 'active' : ''}" data-seg="${esc(name)}" data-value="${esc(o.value)}">${esc(o.label)}</button>`).join('')}</div>`;
+}
+
+function applySettingChange(restartIfIdle = true): void {
+  saveSettings();
+  if (isOnline()) {
+    toast(L('nextGameNote'));
+    renderTab();
+    return;
+  }
+  if (restartIfIdle && !inProgress()) {
+    startGame();
+  } else if (inProgress()) {
+    toast(L('nextGameNote'));
+  }
+  renderTab();
+}
+
+function renderHomeTab(body: HTMLElement): void {
+  const p = profile;
+  const cats = ['bullet', 'blitz', 'rapid', 'classical'] as const;
+  const totals = p ? cats.reduce((acc, c) => ({
+    games: acc.games + p.ratings[c].games,
+    wins: acc.wins + p.ratings[c].wins,
+    draws: acc.draws + p.ratings[c].draws,
+    losses: acc.losses + p.ratings[c].losses,
+  }), { games: 0, wins: 0, draws: 0, losses: 0 }) : { games: 0, wins: 0, draws: 0, losses: 0 };
+  const mainRating = p ? p.ratings[categoryFor(gameTc.minutes)].rating : 1500;
+  const resultLabel = (r: GameResult): string =>
+    r === 'win' ? L('resultWin') : r === 'loss' ? L('resultLoss') : L('resultDraw');
+  body.innerHTML = `
+    <div class="home-chip">
+      <div class="big-avatar" aria-hidden="true">${avatarHtml(p?.avatar ?? '♞', 'w')}</div>
+      <div class="home-chip-text">
+        <div class="home-name"><span dir="auto">${esc(displayName())}</span>${flagHtml(p?.country ?? '', settings.lang)}</div>
+        <div class="home-rating">${esc(L('eloLabel'))} ${fmtNum(mainRating)}</div>
+      </div>
+    </div>
+    <button class="btn primary play-now home-main" id="home-play">${esc(L('playNow'))}</button>
+    <div class="home-actions">
+      <button class="btn" id="home-invite">${esc(L('invite'))}</button>
+      <button class="btn" id="home-tables">${esc(L('tables'))}</button>
+    </div>
+    <p class="field-note">${esc(L('guestFullPlay'))}</p>
+    ${totals.games > 0 ? `
+    <div>
+      <h3>${esc(L('yourStats'))}</h3>
+      <div class="home-stats">
+        <div><strong>${fmtNum(totals.games)}</strong><span>${esc(L('games'))}</span></div>
+        <div><strong>${fmtNum(totals.wins)}</strong><span>${esc(L('wins'))}</span></div>
+        <div><strong>${fmtNum(totals.draws)}</strong><span>${esc(L('draws'))}</span></div>
+        <div><strong>${fmtNum(totals.losses)}</strong><span>${esc(L('losses'))}</span></div>
+      </div>
+    </div>` : ''}
+    <div>
+      <h3>${esc(L('previousGames'))}</h3>
+      ${!p || p.history.length === 0
+        ? `<div class="note">${esc(L('historyEmpty'))}</div>`
+        : p.history.slice(0, 15).map((h, i) => `
+          <button class="history-row history-btn" data-history="${i}">
+            <span class="res ${h.result}">${esc(resultLabel(h.result))}</span>
+            <span>${esc(L('vs'))} <span dir="auto">${esc(h.opponent)}</span></span>
+            <span dir="ltr">${esc(h.timeControl)}</span>
+            <span>${esc(L('eloLabel'))} ${fmtNum(h.ratingAfter)} <span dir="ltr">(${h.ratingAfter - h.ratingBefore >= 0 ? '+' : '−'}${fmtNum(Math.abs(h.ratingAfter - h.ratingBefore))})</span></span>
+            <span class="when">${esc(new Date(h.date).toLocaleDateString(settings.lang === 'ar' ? 'ar' : 'en'))}</span>
+          </button>`).join('')}
+    </div>`;
+  body.querySelector('#home-play')?.addEventListener('click', () => goTab('play'));
+  body.querySelector('#home-invite')?.addEventListener('click', () => void invite());
+  body.querySelector('#home-tables')?.addEventListener('click', () => goTab('tables'));
+  body.querySelectorAll<HTMLButtonElement>('[data-history]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const h = profile?.history[Number(b.dataset.history)];
+      if (!h) return;
+      toast(`${resultLabel(h.result)} ${L('vs')} ${h.opponent} · ${h.moves} ${L('movesCount')} · ${L('eloLabel')} ${fmtNum(h.ratingBefore)} ← ${fmtNum(h.ratingAfter)}`);
+    });
+  });
+}
+
+function renderPlayTab(body: HTMLElement): void {
+  // ONE play section (Abdulrahman, v5): pick how, pick the time, start.
+  const choice = (value: PlayChoice, title: string, desc: string): string => `
+    <button class="play-choice ${playChoice === value ? 'active' : ''}" data-play-choice="${value}"
+            aria-pressed="${playChoice === value}">
+      <span class="pc-title">${esc(title)}</span>
+      <span class="pc-desc">${esc(desc)}</span>
+    </button>`;
+  body.innerHTML = `
+    <div class="play-choices" role="group" aria-label="${esc(L('mode'))}">
+      ${choice('online', L('playOnline'), L('playOnlineDesc'))}
+      ${choice('bot', L('modeBot'), L('playBotDesc'))}
+      ${choice('local', L('modeLocal'), L('playLocalDesc'))}
+    </div>
+    ${playChoice === 'bot' ? `
+    <div class="field"><label>${esc(L('botLevel'))}</label>
+      ${segButtons('level', [
+        { value: 'easy', label: `${L('easy')} · ${fmtNum(BOT_RATINGS.easy)}` },
+        { value: 'medium', label: `${L('medium')} · ${fmtNum(BOT_RATINGS.medium)}` },
+        { value: 'hard', label: `${L('hard')} · ${fmtNum(BOT_RATINGS.hard)}` },
+      ], settings.level)}
+    </div>
+    <div class="field"><label>${esc(L('playAs'))}</label>
+      ${segButtons('color', [
+        { value: 'w', label: L('white') },
+        { value: 'b', label: L('black') },
+        { value: 'random', label: L('random') },
+      ], settings.colorChoice)}
+    </div>` : ''}
+    <div class="field"><label for="tc-select">${esc(L('timeControl'))}</label>
+      <select id="tc-select">
+        ${TC_PRESETS.map((tc, i) =>
+          `<option value="${i}" ${i === settings.tcIndex ? 'selected' : ''}>${esc(tcLabel(tc))}${tc.increment ? ` (${tc.increment} ${esc(L('increment'))})` : ''}</option>`).join('')}
+      </select>
+    </div>
+    <button class="btn primary play-now home-main" id="btn-start-game">${esc(L('startGame'))}</button>
+    <p class="field-note">${esc(L('guestFullPlay'))}</p>`;
+
+  body.querySelectorAll<HTMLButtonElement>('[data-play-choice]').forEach((b) => {
+    b.addEventListener('click', () => {
+      playChoice = b.dataset.playChoice as PlayChoice;
+      if (playChoice !== 'online') {
+        settings.mode = playChoice;
+        saveSettings();
+      }
+      renderTab();
+    });
+  });
+  body.querySelector('#btn-start-game')?.addEventListener('click', () => {
+    if (playChoice === 'online') {
+      tableForm.tcIndex = settings.tcIndex;
+      void quickOnlineMatch();
+    } else {
+      settings.mode = playChoice;
+      saveSettings();
+      void requestNewGame();
+    }
+  });
+  body.querySelectorAll<HTMLButtonElement>('[data-seg]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const name = b.dataset.seg;
+      const value = b.dataset.value as string;
+      if (name === 'level') settings.level = value as BotLevel;
+      else if (name === 'color') settings.colorChoice = value as ColorChoice;
+      else return;
+      saveSettings();
+      renderTab();
+    });
+  });
+  body.querySelector<HTMLSelectElement>('#tc-select')?.addEventListener('change', (e) => {
+    settings.tcIndex = Number((e.target as HTMLSelectElement).value);
+    saveSettings();
+  });
+}
+function renderSettingsTab(body: HTMLElement): void {
+  body.innerHTML = `<div id="settings-profile" class="settings-stack"></div>
+    <div id="settings-look" class="settings-stack"></div>`;
+  const prof = body.querySelector<HTMLElement>('#settings-profile');
+  const look = body.querySelector<HTMLElement>('#settings-look');
+  if (prof) renderProfileTab(prof);
+  if (!look) return;
+  const swatch = (style: BoardStyle, light: string, dark: string): string => `
+    <button class="swatch ${settings.style === style ? 'active' : ''}" data-style="${style}">
+      <span class="mini">${Array.from({ length: 8 }, (_, i) =>
+        `<i style="background:${(Math.floor(i / 4) + i) % 2 === 0 ? light : dark}"></i>`).join('')}</span>
+      ${esc(styleName(style))}
+    </button>`;
+  look.innerHTML = `
+    <div class="field"><label>${esc(L('boardStyle'))}</label>
+      <div class="style-swatches">
+        ${swatch('andalus', '#f0dcba', '#a9714a')}
+        ${swatch('majlis', '#efe3c2', '#1d6a4f')}
+        ${swatch('desert', '#e8d5ae', '#5b4a8a')}
+      </div>
+    </div>
+    <div class="field"><label>${esc(L('pieceSet'))}</label>
+      <div class="piece-sets">
+        ${PIECE_SETS.map((set) => `
+        <button class="piece-set ${settings.pieceSet === set.id ? 'active' : ''}" data-pieces="${set.id}"
+                aria-pressed="${settings.pieceSet === set.id}">
+          <span class="ps-name">${esc(settings.lang === 'ar' ? set.nameAr : set.nameEn)}</span>
+          <span class="ps-row">${(['k', 'q', 'b', 'n', 'r', 'p'] as PieceSymbol[])
+            .map((pc) => pieceSvg(set.id, 'w', pc)).join('')}</span>
+          <span class="ps-row">${(['k', 'q', 'b', 'n', 'r', 'p'] as PieceSymbol[])
+            .map((pc) => pieceSvg(set.id, 'b', pc)).join('')}</span>
+        </button>`).join('')}
+      </div>
+    </div>
+    <div class="field"><label>${esc(L('soundOn'))}</label>
+      ${segButtons('sound', [
+        { value: 'on', label: L('on') },
+        { value: 'off', label: L('off') },
+      ], settings.sound ? 'on' : 'off', L('soundOn'))}
+    </div>
+    <div class="field"><label>${esc(L('coordinates'))}</label>
+      ${segButtons('coords', [
+        { value: 'on', label: L('on') },
+        { value: 'off', label: L('off') },
+      ], settings.coordinates ? 'on' : 'off', L('coordinates'))}
+    </div>
+    <div class="field"><label>${esc(L('hint'))}</label>
+      ${segButtons('hint', [
+        { value: 'on', label: L('on') },
+        { value: 'off', label: L('off') },
+      ], settings.hint ? 'on' : 'off', L('hint'))}
+      <p class="field-note">${esc(L('hintNote'))}</p>
+    </div>
+    <div class="field"><label>${esc(L('zen'))}</label>
+      ${segButtons('focus', [
+        { value: 'on', label: L('on') },
+        { value: 'off', label: L('off') },
+      ], settings.focus ? 'on' : 'off', L('zen'))}
+      <p class="field-note">${esc(L('focusNote'))}</p>
+    </div>
+    <button class="btn" id="btn-lang-settings">${esc(L('language'))}</button>
+    <p class="field-note">${esc(L('aboutKeshat'))}</p>`;
+  look.querySelectorAll<HTMLButtonElement>('[data-style]').forEach((b) => {
+    b.addEventListener('click', () => {
+      settings.style = b.dataset.style as BoardStyle;
+      saveSettings();
+      renderBoard();
+      renderTab();
+    });
+  });
+  look.querySelectorAll<HTMLButtonElement>('[data-pieces]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const set = b.dataset.pieces;
+      if (!isPieceSetId(set)) return;
+      settings.pieceSet = set;
+      saveSettings();
+      pieceEls = [];
+      renderBoard(true);
+      renderBars();
+      renderTab();
+    });
+  });
+  look.querySelectorAll<HTMLButtonElement>('[data-seg]').forEach((b) => {
+    b.addEventListener('click', () => {
+      if (b.dataset.seg === 'sound') {
+        settings.sound = b.dataset.value === 'on';
+        setSoundEnabled(settings.sound);
+      } else if (b.dataset.seg === 'coords') {
+        settings.coordinates = b.dataset.value === 'on';
+        renderBoard(true);
+      } else if (b.dataset.seg === 'hint') {
+        settings.hint = b.dataset.value === 'on';
+        if (!settings.hint) { hintMove = null; renderBoard(); }
+        const hintBtn = document.querySelector<HTMLElement>('#btn-hint');
+        if (hintBtn) hintBtn.hidden = !settings.hint;
+      } else if (b.dataset.seg === 'focus') {
+        settings.focus = b.dataset.value === 'on';
+        setZen(settings.focus && activeTab === 'game');
+      } else return;
+      saveSettings();
+      renderTab();
+    });
+  });
+  look.querySelector('#btn-lang-settings')?.addEventListener('click', () => {
+    settings.lang = settings.lang === 'ar' ? 'en' : 'ar';
+    saveSettings();
+    buildApp();
+    renderAll();
+  });
+}
+
+function renderTablesTab(body: HTMLElement): void {
+  const seatOccupied = (v: unknown): boolean => !!v;
+  const seatName = (v: unknown): string => {
+    if (v && typeof v === 'object' && 'name' in (v as Record<string, unknown>)) {
+      return String((v as Record<string, unknown>).name);
+    }
+    return '';
+  };
+  const stateBadge = (state: string): string => {
+    const st = state.toLowerCase();
+    if (st === 'playing') return `<span class="badge playing">${esc(L('playingNow'))}</span>`;
+    if (st === 'finished' || st === 'closed') return `<span class="badge">${esc(L('onlineFinished'))}</span>`;
+    return `<span class="badge">${esc(L('waiting'))}</span>`;
+  };
+
+  const currentTableHtml = isOnline() && online ? `
+    <article class="table-card current-table">
+      <div class="tname">${esc(L('tables'))} · <span dir="ltr">${esc(online.code)}</span>
+        ${stateBadge(online.table?.state ?? 'waiting')}
+        <span class="badge ${online.table?.rated ? 'rated' : ''}">${esc(online.table?.rated ? L('onlineRated') : L('onlineCasual'))}</span>
+      </div>
+      ${inviteBoxHtml(online.code)}
+      <button class="btn small" id="btn-leave-table">${esc(L('onlineLeave'))}</button>
+    </article>` : '';
+
+  let listHtml = '';
+  if (tablesUi.status === 'loading' || tablesUi.status === 'idle') {
+    listHtml = `<div class="note" role="status">${esc(L('onlineLoading'))}</div>`;
+  } else if (tablesUi.status === 'offline' || tablesUi.status === 'error') {
+    listHtml = `<div class="note online-offline-note">
+      <strong>${esc(L('onlineOffline'))}</strong>
+      <p>${esc(L('onlineOfflineNote'))}</p>
+      <button class="btn primary small" id="btn-offline-bot">${esc(L('modeBot'))}</button>
+    </div>`;
+  } else if (tablesUi.list.length === 0) {
+    listHtml = `<div class="note">${esc(L('onlineEmpty'))}</div>`;
+  } else {
+    listHtml = tablesUi.list.map((tb) => {
+      const st = (tb.state ?? '').toLowerCase();
+      const whiteTaken = seatOccupied(tb.seats?.white);
+      const blackTaken = seatOccupied(tb.seats?.black);
+      const freeSeat = !whiteTaken || !blackTaken;
+      const canSit = st !== 'playing' && st !== 'finished' && st !== 'closed' && freeSeat;
+      const isMine = online?.code === tb.code;
+      const seatsLine = [
+        seatName(tb.seats?.white) || (whiteTaken ? '♔' : '♔ ·'),
+        seatName(tb.seats?.black) || (blackTaken ? '♚' : '♚ ·'),
+      ].join('  ×  ');
+      return `
+      <article class="table-card">
+        <div class="tname">
+          <span dir="auto">${esc(tb.host?.name ?? L('host'))}</span>${flagHtml(tb.host?.country ?? '', settings.lang)}
+          ${stateBadge(tb.state ?? '')}
+          <span class="badge ${tb.rated ? 'rated' : ''}">${esc(tb.rated ? L('onlineRated') : L('onlineCasual'))}</span>
+        </div>
+        <div class="meta">
+          <span>${esc(L('eloLabel'))}: ${fmtNum(tb.host?.rating ?? 1500)}</span>
+          <span dir="ltr">${esc(tcFromMs(tb.timeControl?.initialMs ?? 0, tb.timeControl?.incrementMs ?? 0))}</span>
+          <span dir="auto">${esc(seatsLine)}</span>
+          <span>${fmtNum(tb.spectators ?? 0)} ${esc(L('spectators'))}</span>
+          <span dir="ltr">${esc(tb.code)}</span>
+        </div>
+        <div class="table-actions">
+          ${canSit
+            ? `<button class="btn primary small" data-join="${esc(tb.code)}" ${isMine ? 'disabled' : ''}>${esc(L('sitAndPlay'))}</button>`
+            : `<span class="badge">${esc(st === 'playing' ? L('playingNow') : L('onlineFull'))}</span>`}
+          <button class="btn small" data-spectate="${esc(tb.code)}" ${isMine ? 'disabled' : ''}>${esc(L('onlineSpectate'))}</button>
+        </div>
+      </article>`;
+    }).join('');
+  }
+
+  body.innerHTML = `
+    ${currentTableHtml}
+    <div class="field"><label for="online-tc-select">${esc(L('timeControl'))}</label>
+      <select id="online-tc-select">
+        ${TC_PRESETS.map((tc, i) =>
+          `<option value="${i}" ${i === tableForm.tcIndex ? 'selected' : ''}>${esc(tcLabel(tc))}${tc.increment ? ` (${tc.increment} ${esc(L('increment'))})` : ''}</option>`).join('')}
+      </select>
+    </div>
+    <div class="field"><label>${esc(L('onlineRated'))} / ${esc(L('onlineCasual'))}</label>
+      ${segButtons('online-rated', [
+        { value: 'rated', label: L('onlineRated') },
+        { value: 'casual', label: L('onlineCasual') },
+      ], tableForm.rated ? 'rated' : 'casual')}
+    </div>
+    <button class="btn primary play-now" id="btn-quickmatch" ${tablesUi.busy ? 'disabled' : ''}>${esc(L('onlinePlayNow'))}</button>
+    <button class="btn primary" id="btn-create-table" ${tablesUi.busy ? 'disabled' : ''}>${esc(L('createTable'))}</button>
+    <div class="field"><label for="join-code">${esc(L('onlineJoinCode'))}</label>
+      <div class="chat-row">
+        <input type="text" id="join-code" dir="ltr" maxlength="32" autocomplete="off"
+               placeholder="${esc(L('onlineJoinCodePlaceholder'))}" value="${esc(joinCodeDraft)}">
+        <button class="btn primary" id="btn-join-code">${esc(L('onlineJoin'))}</button>
+      </div>
+    </div>
+    <div class="tables-head">
+      <h3>${esc(L('onlineOpenTables'))}</h3>
+      <button class="btn small" id="btn-refresh-tables">${esc(L('onlineRefresh'))}</button>
+    </div>
+    ${listHtml}`;
+
+  body.querySelector('#btn-quickmatch')?.addEventListener('click', () => void quickOnlineMatch());
+  body.querySelector('#btn-create-table')?.addEventListener('click', () => void createOnlineTable());
+  body.querySelector('#btn-refresh-tables')?.addEventListener('click', () => void fetchTables(true));
+  body.querySelector('#btn-leave-table')?.addEventListener('click', () => leaveOnlineTable(true));
+  body.querySelector('#btn-offline-bot')?.addEventListener('click', () => {
+    settings.mode = 'bot';
+    saveSettings();
+    startGame();
+    showGame();
+  });
+  body.querySelector<HTMLSelectElement>('#online-tc-select')?.addEventListener('change', (e) => {
+    tableForm.tcIndex = Number((e.target as HTMLSelectElement).value);
+  });
+  body.querySelectorAll<HTMLButtonElement>('[data-seg]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const name = b.dataset.seg;
+      const value = b.dataset.value as string;
+      if (name === 'online-rated') tableForm.rated = value === 'rated';
+      else if (name === 'online-visibility') tableForm.visibility = value as 'public' | 'private';
+      else if (name === 'online-seat') tableForm.seat = value as SeatColor | 'random';
+      else return;
+      renderTab();
+    });
+  });
+  const codeInput = body.querySelector<HTMLInputElement>('#join-code');
+  codeInput?.addEventListener('input', () => { joinCodeDraft = codeInput.value; });
+  const joinByCode = (): void => {
+    const code = (codeInput?.value ?? '').trim();
+    if (code) void joinOnlineTable(code, 'auto');
+  };
+  body.querySelector('#btn-join-code')?.addEventListener('click', joinByCode);
+  codeInput?.addEventListener('keydown', (e) => { if (e.key === 'Enter') joinByCode(); });
+  body.querySelectorAll<HTMLButtonElement>('[data-join]').forEach((b) => {
+    b.addEventListener('click', () => void joinOnlineTable(b.dataset.join ?? '', 'auto'));
+  });
+  body.querySelectorAll<HTMLButtonElement>('[data-spectate]').forEach((b) => {
+    b.addEventListener('click', () => void joinOnlineTable(b.dataset.spectate ?? '', 'spectator'));
+  });
+  body.querySelectorAll<HTMLElement>('[data-banner]').forEach((el) => {
+    el.addEventListener('click', () => {
+      if (!online) return;
+      if (el.dataset.banner === 'copy') {
+        void navigator.clipboard?.writeText(inviteUrl(online.code))
+          .then(() => toast(L('onlineLinkCopied')))
+          .catch(() => toast(L('shareFailed')));
+      } else if (el.dataset.banner === 'share') void invite();
+    });
+  });
+
+  // Real list only — fetched on entering the tab, never faked.
+  void fetchTables();
+}
+
+const isPhone = (): boolean => window.innerWidth <= 640;
+
+/* App shell views (v4): home is the front door; the game screen is its
+   own clean view; chat is a full-height sheet over the game. */
+function syncView(): void {
+  document.body.dataset.view = activeTab;
+  document.body.classList.toggle('sheet-open', activeTab === 'chat');
+  document.querySelectorAll('[data-tab]').forEach((x) => {
+    const el = x as HTMLElement;
+    el.classList.toggle('active', el.dataset.tab === activeTab);
+    el.setAttribute('aria-current', String(el.dataset.tab === activeTab));
+  });
+}
+const sectionScroll = new Map<Tab, number>();
+function enterTransition(): void {
+  const target = activeTab === 'game'
+    ? document.querySelector<HTMLElement>('.board-col')
+    : document.querySelector<HTMLElement>('#tab-body');
+  if (!target) return;
+  target.classList.remove('view-enter');
+  void target.offsetWidth; // restart the animation cleanly
+  target.classList.add('view-enter');
+}
+function showGame(): void {
+  sectionScroll.set(activeTab, window.scrollY);
+  activeTab = 'game';
+  syncView();
+  setZen(settings.focus);
+  window.scrollTo({ top: 0 });
+  enterTransition();
+}
+/** Legacy name kept for call sites: returning to the board. */
+function closeSheet(): void { showGame(); }
+
+function goTab(tab: Tab): void {
+  if (tab === activeTab && tab !== 'chat') return;
+  sectionScroll.set(activeTab, window.scrollY);
+  activeTab = tab;
+  if (tab !== 'game') setZen(false);
+  syncView();
+  renderTab();
+  enterTransition();
+  // Restore where he left this section (home/play/tables/settings);
+  // game and chat always start clean at the top.
+  const restore = tab === 'game' || tab === 'chat' ? 0 : (sectionScroll.get(tab) ?? 0);
+  window.requestAnimationFrame(() => window.scrollTo({ top: restore }));
+  if (tab === 'chat') {
+    window.setTimeout(() => document.querySelector<HTMLInputElement>('#chat-input')?.focus(), 60);
+  }
+}
+
+function syncTabs(): void {
+  syncView();
+  renderTab();
+}
+
+/* chat + voice */
+let micStream: MediaStream | null = null;
+let micRaf = 0;
+
+function pushChat(from: 'me' | 'them', name: string, text: string): void {
+  chatMsgs.push({ from, name, text });
+  const log = document.querySelector<HTMLElement>('#chat-log');
+  if (log) {
+    log.insertAdjacentHTML('beforeend',
+      `<div class="msg ${from}"><span class="from">${esc(name)}</span>${esc(text)}</div>`);
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+function sendChat(text: string): void {
+  const clean = text.trim();
+  if (!clean) return;
+  if (isOnline() && online) {
+    const msg = clean.slice(0, 500);
+    onlineChat.push({
+      from: 'me', name: displayName(), text: msg,
+      country: profile?.country ?? '', pending: true,
+    });
+    const log = document.querySelector<HTMLElement>('#chat-log[data-online="1"]');
+    if (log) {
+      log.insertAdjacentHTML('beforeend',
+        `<div class="msg me"><span class="from"><span dir="auto">${esc(displayName())}</span>${flagHtml(profile?.country ?? '', settings.lang)}</span>${esc(msg)}</div>`);
+      hydrateFlags(log);
+      log.scrollTop = log.scrollHeight;
+    }
+    online.conn?.send('chat', { text: msg });
+    return;
+  }
+  pushChat('me', displayName(), clean.slice(0, 300));
+  if (gameMode === 'bot' && Math.random() < 0.65) {
+    window.setTimeout(() => {
+      const replies = list(settings.lang, 'botReplies');
+      pushChat('them', botDisplayName(), replies[Math.floor(Math.random() * replies.length)]);
+    }, 800 + Math.random() * 900);
+  }
+}
+
+function renderChatTab(body: HTMLElement): void {
+  const onlineMode = isOnline() && !!online;
+  if (!onlineMode && chatMsgs.length === 0) {
+    chatMsgs.push({ from: 'them', name: botDisplayName(), text: L('welcomeChat') });
+  }
+  const msgs = onlineMode ? onlineChat : chatMsgs;
+  body.innerHTML = `
+    <div class="chat-wrap">
+      <div class="chat-log" id="chat-log" ${onlineMode ? 'data-online="1"' : ''}>
+        ${msgs.length === 0
+          ? `<div class="empty">${esc(L('onlineChatEmpty'))}</div>`
+          : msgs.map((m) => `<div class="msg ${m.from}"><span class="from"><span dir="auto">${esc(m.name)}</span>${flagHtml(m.country ?? '', settings.lang)}</span>${esc(m.text)}</div>`).join('')}
+      </div>
+      <div class="phrases" aria-label="${esc(L('quickPhrases'))}">
+        ${list(settings.lang, 'phrases').map((ph) => `<button class="btn" data-phrase="${esc(ph)}">${esc(ph)}</button>`).join('')}
+      </div>
+      <div class="chat-row">
+        <input type="text" id="chat-input" maxlength="${onlineMode ? 500 : 300}" dir="auto"
+               placeholder="${esc(L('chatPlaceholder'))}" aria-label="${esc(L('chatPlaceholder'))}"
+               autocomplete="off" enterkeyhint="send" value="${esc(chatDraft)}">
+        <button class="btn primary" id="chat-send">${esc(L('send'))}</button>
+      </div>
+      ${onlineMode
+        ? `<p class="field-note" id="voice-status" role="status">${esc(voiceStatusText())}</p>`
+        : `<button class="btn small" id="btn-mic">${esc(micStream ? L('micStop') : L('micTest'))}</button>
+           <div class="mic-meter" ${micStream ? '' : 'hidden'}><i id="mic-level"></i></div>`}
+    </div>`;
+
+  const log = body.querySelector<HTMLElement>('#chat-log');
+  if (log) log.scrollTop = log.scrollHeight;
+  const input = body.querySelector<HTMLInputElement>('#chat-input');
+  input?.addEventListener('input', () => { chatDraft = input.value; });
+  const dismissKeyboard = (): void => {
+    // Abdulrahman: after sending, the keyboard goes down by itself.
+    if (window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window) {
+      input?.blur();
+    }
+  };
+  const send = (): void => {
+    if (input && input.value.trim()) {
+      sendChat(input.value);
+      input.value = '';
+      chatDraft = '';
+      dismissKeyboard();
+      const lg = body.querySelector<HTMLElement>('#chat-log');
+      if (lg) lg.scrollTop = lg.scrollHeight;
+    }
+  };
+  body.querySelector('#chat-send')?.addEventListener('click', send);
+  input?.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+  body.querySelectorAll<HTMLButtonElement>('[data-phrase]').forEach((b) => {
+    b.addEventListener('click', () => {
+      sendChat(b.dataset.phrase ?? '');
+      dismissKeyboard();
+    });
+  });
+  body.querySelector('#btn-mic')?.addEventListener('click', () => void toggleMic());
+}
+
+async function toggleMic(): Promise<void> {
+  if (micStream) {
+    stopMic();
+    renderTab();
+    return;
+  }
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    toast(L('micDenied'));
+    return;
+  }
+  renderTab();
+  const ac = new AudioContext();
+  const source = ac.createMediaStreamSource(micStream);
+  const analyser = ac.createAnalyser();
+  analyser.fftSize = 512;
+  source.connect(analyser);
+  const data = new Uint8Array(analyser.frequencyBinCount);
+  const tick = (): void => {
+    if (!micStream) { void ac.close(); return; }
+    analyser.getByteTimeDomainData(data);
+    let peak = 0;
+    for (const v of data) peak = Math.max(peak, Math.abs(v - 128) / 128);
+    const bar = document.querySelector<HTMLElement>('#mic-level');
+    if (bar) bar.style.width = `${Math.min(100, Math.round(peak * 160))}%`;
+    micRaf = requestAnimationFrame(tick);
+  };
+  tick();
+}
+function stopMic(): void {
+  cancelAnimationFrame(micRaf);
+  micStream?.getTracks().forEach((tr) => tr.stop());
+  micStream = null;
+}
+
+/* profile */
+function renderProfileTab(body: HTMLElement): void {
+  const p = profile;
+  if (!p) { body.innerHTML = '<div class="note">…</div>'; return; }
+  const cats = ['bullet', 'blitz', 'rapid', 'classical'] as const;
+  const totals = cats.reduce(
+    (acc, c) => ({
+      games: acc.games + p.ratings[c].games,
+      wins: acc.wins + p.ratings[c].wins,
+      losses: acc.losses + p.ratings[c].losses,
+      draws: acc.draws + p.ratings[c].draws,
+    }),
+    { games: 0, wins: 0, losses: 0, draws: 0 },
+  );
+  const resultLabel = (r: GameResult): string =>
+    r === 'win' ? L('resultWin') : r === 'loss' ? L('resultLoss') : L('resultDraw');
+  body.innerHTML = `
+    <div class="profile-head">
+      <div class="big-avatar" aria-hidden="true">${avatarHtml(p.avatar, 'w')}</div>
+      <div>
+        <h2 dir="auto">${esc(displayName())} ${flagHtml(p.country, settings.lang)}</h2>
+        <div>${totals.games} ${esc(L('games'))} · ${totals.wins} ${esc(L('wins'))} · ${totals.draws} ${esc(L('draws'))} · ${totals.losses} ${esc(L('losses'))}</div>
+      </div>
+    </div>
+    <div class="note">${esc(L('profileHonest'))}</div>
+    <button class="btn" id="btn-google" style="display:flex;align-items:center;justify-content:center;gap:10px;background:#fff;color:#1f1f1f;border-color:#dadce0">
+      <svg width="20" height="20" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/></svg>
+      ${esc(L('googleSignIn'))}
+    </button>
+    <div class="field"><label for="name-input">${esc(L('yourName'))}</label>
+      <div class="chat-row">
+        <input type="text" id="name-input" dir="auto" maxlength="40" value="${esc(p.name)}" placeholder="${esc(L('guest'))}">
+        <button class="btn primary" id="btn-save-name">${esc(L('save'))}</button>
+      </div>
+    </div>
+    <div class="field"><label>${esc(L('avatar'))}</label>
+      <div class="avatar-choices">
+        ${AVATARS.map((a) => `<button class="${a === p.avatar ? 'active' : ''}" data-avatar="${esc(a)}" aria-label="${esc(pieceName(AVATAR_PIECE[a]))}">${avatarHtml(a, 'w')}</button>`).join('')}
+      </div>
+    </div>
+    <div class="field"><label for="flag-search">${esc(L('yourFlag'))} ${flagHtml(p.country, settings.lang)}</label>
+      <input type="text" id="flag-search" dir="auto" placeholder="${esc(L('flagSearch'))}" autocomplete="off">
+      <div class="flag-list" id="flag-list"></div>
+      <p class="field-note">${esc(L('flagNote'))}</p>
+    </div>
+    <div>
+      <h3>${esc(L('ratings'))}</h3>
+      <div class="rating-grid">
+        ${cats.map((c) => `
+          <div class="rating-card">
+            <div class="cat">${esc(L(c))}</div>
+            <div class="num">${fmtNum(p.ratings[c].rating)}</div>
+            <div class="wld">${p.ratings[c].games} ${esc(L('games'))} · ${p.ratings[c].wins}/${p.ratings[c].draws}/${p.ratings[c].losses}</div>
+          </div>`).join('')}
+      </div>
+    </div>
+    <div>
+      <h3>${esc(L('history'))}</h3>
+      ${p.history.length === 0
+        ? `<div class="note">${esc(L('historyEmpty'))}</div>`
+        : p.history.slice(0, 20).map((h) => `
+          <div class="history-row">
+            <span class="res ${h.result}">${esc(resultLabel(h.result))}</span>
+            <span>${esc(L('vs'))} ${esc(h.opponent)}</span>
+            <span dir="ltr">${esc(h.timeControl)}</span>
+            <span>${h.moves} ${esc(L('movesCount'))}</span>
+            <span>${esc(L('eloLabel'))} ${fmtNum(h.ratingBefore)} ← ${fmtNum(h.ratingAfter)}</span>
+            <span class="when">${esc(new Date(h.date).toLocaleDateString(settings.lang === 'ar' ? 'ar' : 'en'))}</span>
+          </div>`).join('')}
+    </div>`;
+
+  body.querySelector('#btn-google')?.addEventListener('click', () => toast(L('googleComing')));
+  body.querySelector('#btn-save-name')?.addEventListener('click', () => {
+    const input = body.querySelector<HTMLInputElement>('#name-input');
+    void store.updateName(input?.value ?? '').then((updated) => {
+      profile = updated;
+      syncProfileIfGuest(updated.name, updated.country);
+      toast(L('saved'));
+      renderBars();
+      renderTab();
+    });
+  });
+  const flagList = body.querySelector<HTMLElement>('#flag-list');
+  const renderFlagList = (query: string): void => {
+    if (!flagList) return;
+    const q = query.trim().toLowerCase();
+    const all = pickerCountries(settings.lang);
+    const shown = (q
+      ? all.filter((c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase() === q)
+      : all.slice(0, 22)
+    ).slice(0, 40);
+    flagList.innerHTML =
+      `<button class="flag-option ${p.country === '' ? 'active' : ''}" data-country="">${esc(L('flagNone'))}</button>`
+      + shown.map((c) =>
+        `<button class="flag-option ${c.code === p.country ? 'active' : ''}" data-country="${c.code}">${flagHtml(c.code, settings.lang)}<span>${esc(c.name)}</span></button>`).join('');
+    hydrateFlags(flagList);
+    flagList.querySelectorAll<HTMLButtonElement>('[data-country]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const code = b.dataset.country ?? '';
+        if (code !== '' && !isCountryCode(code)) return;
+        void store.updateCountry(code).then((updated) => {
+          profile = updated;
+          syncProfileIfGuest(updated.name, updated.country);
+          toast(L('saved'));
+          renderBars();
+          renderTab();
+        });
+      });
+    });
+  };
+  renderFlagList('');
+  body.querySelector<HTMLInputElement>('#flag-search')?.addEventListener('input', (e) => {
+    renderFlagList((e.target as HTMLInputElement).value);
+  });
+  body.querySelectorAll<HTMLButtonElement>('[data-avatar]').forEach((b) => {
+    b.addEventListener('click', () => {
+      void store.updateAvatar(b.dataset.avatar ?? '♞').then((updated) => {
+        profile = updated;
+        renderBars();
+        renderTab();
+      });
+    });
+  });
+}
+
+function renderTab(): void {
+  const body = document.querySelector<HTMLElement>('#tab-body');
+  if (!body) return;
+  const sheetTitle = document.querySelector<HTMLElement>('#sheet-title');
+  if (sheetTitle) sheetTitle.textContent = activeTab === 'game' ? '' : L(activeTab as 'home' | 'play' | 'tables' | 'settings' | 'chat');
+  if (activeTab !== 'chat' && micStream) stopMic();
+  if (activeTab === 'home') renderHomeTab(body);
+  else if (activeTab === 'play') renderPlayTab(body);
+  else if (activeTab === 'tables') renderTablesTab(body);
+  else if (activeTab === 'chat') renderChatTab(body);
+  else if (activeTab === 'settings') renderSettingsTab(body);
+  hydrateFlags(body);
+}
+
+/* ---------------- init ---------------- */
+function seedQaHome(): void {
+  if (!profile) return;
+  profile.name = 'عبدالرحمن';
+  profile.country = 'SA';
+  profile.ratings.blitz = { rating: 1210, games: 42, wins: 24, losses: 15, draws: 3 };
+  profile.history = [
+    { date: new Date().toISOString(), opponent: 'Garik77776', result: 'win', timeControl: '1+1', category: 'bullet', moves: 25, ratingBefore: 1196, ratingAfter: 1210 },
+    { date: new Date(Date.now() - 86400000).toISOString(), opponent: 'حاسوب كشات', result: 'loss', timeControl: '5+0', category: 'blitz', moves: 38, ratingBefore: 1218, ratingAfter: 1204 },
+    { date: new Date(Date.now() - 172800000).toISOString(), opponent: 'أحمد', result: 'draw', timeControl: '10+0', category: 'rapid', moves: 44, ratingBefore: 1204, ratingAfter: 1204 },
+    { date: new Date(Date.now() - 259200000).toISOString(), opponent: 'سارة', result: 'win', timeControl: '3+2', category: 'blitz', moves: 31, ratingBefore: 1188, ratingAfter: 1204 },
+  ];
+  renderBars();
+  renderTab();
+}
+
+function seedQaPosition(kind: string): void {
+  const lines: Record<string, string> = {
+    mid: 'e4 e5 Nf3 Nc6 Bb5 a6 Bxc6 dxc6 Nxe5 Qd4 Nf3 Qxe4+ Qe2 Qxe2+ Kxe2 Bd6 d4 Ne7 Nc3 O-O Bg5 f6 Bh4 Ng6 Bg3 Bxg3 hxg3 Re8+ Kd3 c5 dxc5 Bg4',
+    win: 'e4 e5 Bc4 Nc6 Qh5 Nf6 Qxf7#',
+  };
+  const line = lines[kind];
+  if (!line) return;
+  if (botTimer) { window.clearTimeout(botTimer); botTimer = null; }
+  let last: Move | null = null;
+  for (const san of line.split(' ')) last = game.move(san);
+  if (last) lastMove = { from: last.from, to: last.to };
+  if (clocks) {
+    clocks = kind === 'mid' ? { w: 18_400, b: 84_000 } : { w: 212_000, b: 196_000 };
+    clockStarted = true;
+    lastTickAt = performance.now();
+  }
+  renderBoard(true);
+  renderAll();
+  if (kind === 'win') checkGameEnd();
+}
+
+async function init(): Promise<void> {
+  setSoundEnabled(settings.sound);
+  profile = await store.getProfile();
+  buildApp();
+  startGame();
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const tableCode = params.get('table');
+    if (tableCode && /^[A-Za-z0-9_-]{2,32}$/.test(tableCode)) {
+      // Invite link: straight to the table as a guest, no sign-up wall.
+      // The param stays in the URL so a refresh rejoins the same seat.
+      void joinOnlineTable(tableCode, 'auto');
+    } else {
+      const qa = params.get('qa');
+      if (qa === 'home') seedQaHome();
+      else if (qa === 'chat') {
+        chatMsgs.push(
+          { from: 'them', name: 'أحمد', text: 'السلام عليكم، لعبة موفقة!' },
+          { from: 'me', name: displayName(), text: 'وعليكم السلام، يلا بينا' },
+          { from: 'them', name: 'أحمد', text: 'نقلة جميلة! ما شفتها جاية' },
+          { from: 'me', name: displayName(), text: 'هههه شاي ولا قهوة؟' },
+        );
+        goTab('chat');
+      } else if (qa === 'takeback') {
+        seedQaPosition('mid');
+        void confirmModal(L('takebackAsk'), L('allow'), L('refuse'));
+      } else if (qa) seedQaPosition(qa);
+    }
+  } catch { /* no URL access */ }
+  if ('serviceWorker' in navigator && import.meta.env.PROD) {
+    try {
+      await navigator.serviceWorker.register('/sw.js');
+    } catch { /* offline support is progressive enhancement */ }
+  }
+}
+
+void init();
