@@ -17,7 +17,7 @@ describe('light/dark theme (AI Studio dc009b0 integration)', () => {
   it('boot script resolves theme before paint (no flash)', () => {
     const html = read('../index.html');
     expect(html).toContain("localStorage.getItem('majlis-chess-settings-v1')");
-    expect(html).toContain("document.documentElement.dataset.theme = t === 'light' ? 'light' : 'dark';");
+    expect(html).toContain("document.documentElement.dataset.theme = 'light';");
     expect(html).toContain('html[data-theme="light"]');
   });
 
@@ -25,7 +25,7 @@ describe('light/dark theme (AI Studio dc009b0 integration)', () => {
     const css = read('../src/client/styles.css');
     expect(css).toContain(':root[data-theme="light"]');
     expect(css).toContain('--bg: #f5f2eb;');
-    expect(css).toContain('--ink: #221e19;');
+    expect(css).toContain('--text: #221e19;');
     // Andalus squares are theme-independent
     expect(css).toContain('.board.style-andalus .sq.light { background: #f0dcba; }');
     expect(css).toContain('.board.style-andalus .sq.dark { background: #a9714a; }');

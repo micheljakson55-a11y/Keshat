@@ -122,7 +122,7 @@ function loadSettings(): Settings {
 function applyTheme(theme: ThemeMode): void {
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', theme === 'light' ? '#f5f2eb' : '#100f0e');
+  if (meta) meta.setAttribute('content', theme === 'light' ? '#f5f2eb' : '#12110f');
 }
 function saveSettings(): void {
   try {

@@ -110,10 +110,13 @@ reduced D1 meta writes, DO persist-failure recovery, SW never caches /api,
 CI workflow, .env.example. Rejected: Express/ws `server.ts` production path
 + bun.lock + port-3000 vite config (conflicts with free Cloudflare
 Worker/DO deploy; npm stays). Second AI Studio commit dc009b0 (light/dark
-theme) integrated on top: settings toggle + boot script + i18n adopted;
-its 3,045-line styles.css rewrite was NOT taken wholesale (it shrank base
-type and risked the v5 phone-shell stability) — instead a light-theme
-layer over the existing CSS, dark look byte-identical in effect.
+theme) then taken IN FULL at the owner's direction («خذ نسختهم وضيفه
+بالكامل»): their styles.css (3,045 lines), index.html, i18n.ts and
+main.ts verbatim — colours, navigation, transitions, spacing and their
+smaller base type included. Our merged features (WS tickets, moderation,
+takeback, voice toggle, chat keyboard-drop, hint/focus, flags) were
+verified present in that base; no breakage fixes were needed (no
+horizontal overflow 320–1280, 223/223 tests). SW keshat-v12.
 
 ## Known limitations (please verify / challenge these)
 
