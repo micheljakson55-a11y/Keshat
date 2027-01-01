@@ -38,6 +38,8 @@ Arabic RTL is the primary interface; English is the second language.
 - **Design:** charcoal layered surfaces with warm copper accents and a
   soft sage-green primary; large, high-contrast type (the owner has weak
   eyesight — accessibility is a real requirement, not a nicety).
+  Dark/light themes (settings «المظهر», dark default; warm-paper light
+  theme, board styles unchanged, theme resolved pre-paint to avoid flash).
 
 ## Honest status
 
@@ -107,7 +109,11 @@ server game history API/UI, draw re-offer cooldown, connection caps,
 reduced D1 meta writes, DO persist-failure recovery, SW never caches /api,
 CI workflow, .env.example. Rejected: Express/ws `server.ts` production path
 + bun.lock + port-3000 vite config (conflicts with free Cloudflare
-Worker/DO deploy; npm stays).
+Worker/DO deploy; npm stays). Second AI Studio commit dc009b0 (light/dark
+theme) integrated on top: settings toggle + boot script + i18n adopted;
+its 3,045-line styles.css rewrite was NOT taken wholesale (it shrank base
+type and risked the v5 phone-shell stability) — instead a light-theme
+layer over the existing CSS, dark look byte-identical in effect.
 
 ## Known limitations (please verify / challenge these)
 

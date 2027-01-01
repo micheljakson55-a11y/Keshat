@@ -13,11 +13,12 @@ Arabic UI copy, Arabic voice rooms), and light enough to run on free tiers.
 > built + tested locally, not yet deployed.** The live site opens on a
 > home page (previous games, stats, bottom navigation), has one clear
 > play section, a consent-based takeback (تراجع) button, full-height
-> chat, and a layered charcoal/copper/sage palette. Online tables
+> chat, a layered charcoal/copper/sage palette, and dark/light themes
+(settings «المظهر», dark default, warm-paper light, no-flash boot). Online tables
 > (Durable Object per table, server-authoritative moves/clocks), guest
 > identity + Glicko-2 ratings, invite links, text chat, quickmatch, and
 > 1v1 WebRTC peer-to-peer voice are implemented and locally verified
-> (219 tests incl. a two-client simulated game). Deploy = `docs/DEPLOY.md`
+> (223 tests incl. a two-client simulated game). Deploy = `docs/DEPLOY.md`
 > (one Worker: API + DO + D1 + static PWA, free tiers). Google one-tap
 > verification is implemented behind `GOOGLE_CLIENT_ID`; until the OAuth
 > client is created it honestly returns `google_not_configured`.

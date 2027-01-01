@@ -13,8 +13,36 @@
     <link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icons/icon-192.png" />
     <title>كشات | Keshat</title>
+    <script>
+      (function(){
+        try {
+          var q = new URLSearchParams(location.search).get('theme');
+          var t = q === 'light' || q === 'dark' ? q : null;
+          if (!t) {
+            var raw = localStorage.getItem('majlis-chess-settings-v1');
+            if (raw) {
+              var s = JSON.parse(raw);
+              if (s && (s.theme === 'light' || s.theme === 'dark')) t = s.theme;
+            }
+          }
+          document.documentElement.dataset.theme = t === 'light' ? 'light' : 'dark';
+          if (t === 'light') {
+            var m = document.querySelector('meta[name="theme-color"]');
+            if (m) m.setAttribute('content', '#f5f2eb');
+          }
+        } catch (e) {
+          document.documentElement.dataset.theme = 'dark';
+        }
+      })();
+    </script>
     <style>
       html,body{margin:0;padding:0;background:#161512;color:#ece9e2;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Arabic",Tahoma,Arial,sans-serif}
+      html[data-theme="light"],html[data-theme="light"] body{background:#f5f2eb;color:#221e19}
+      html[data-theme="light"] .boot .knight{color:#2d6a4f;text-shadow:none}
+      html[data-theme="light"] .boot p{color:#585045}
+      html[data-theme="light"] .boot .bar{background:rgba(34,30,25,.12)}
+      html[data-theme="light"] .boot .bar i{background:#2d6a4f}
+      @media(prefers-reduced-motion:reduce){.boot .bar i{animation:none;width:60%;margin:0 auto}}
       .boot{min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px;box-sizing:border-box}
       .boot .knight{font-size:84px;line-height:1;color:#c9a24b;text-shadow:0 4px 18px rgba(0,0,0,.55)}
       .boot h1{font-size:42px;margin:0;font-weight:800;letter-spacing:.5px}
