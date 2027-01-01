@@ -50,6 +50,9 @@ export { TableDO };
 
 const MAX_BODY_BYTES = 16 * 1024;
 const GOOGLE_SESSION_MS = 90 * 24 * 60 * 60_000;
+const WS_TICKET_TTL_MS = 30_000;
+const REPORT_CATEGORIES = new Set(['cheating', 'abuse', 'spam', 'other']);
+const MAX_REPORT_DETAIL_CHARS = 500;
 
 export interface WorkerOptions {
   /** Fixed store (tests/local). Default: D1 if bound, else memory singleton. */
@@ -121,7 +124,17 @@ export function createWorker(opts: WorkerOptions = {}) {
     const headers: Record<string, string> = {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'strict-origin-when-cross-origin',
+      'permissions-policy': 'microphone=(self), camera=(), geolocation=()',
     };
+    try {
+      if (new URL(request.url).protocol === 'https:') {
+        headers['strict-transport-security'] = 'max-age=31536000; includeSubDomains';
+      }
+    } catch {
+      /* ignore */
+    }
     const origin = allowedOrigin(request, env);
     if (origin) {
       headers['access-control-allow-origin'] = origin;
@@ -143,10 +156,54 @@ export function createWorker(opts: WorkerOptions = {}) {
   async function readBody(
     request: Request,
   ): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; status: number; code: string }> {
-    const text = await request.text();
-    if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
-      return { ok: false, status: 413, code: 'body_too_large' };
+    // Early Content-Length rejection (never relied on alone — stream is also bounded).
+    const clHeader = request.headers.get('content-length');
+    if (clHeader !== null) {
+      const cl = Number(clHeader);
+      if (Number.isFinite(cl) && cl > MAX_BODY_BYTES) {
+        return { ok: false, status: 413, code: 'body_too_large' };
+      }
     }
+    const contentType = request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
+    if (contentType && contentType !== 'application/json') {
+      return { ok: false, status: 415, code: 'unsupported_media_type' };
+    }
+
+    let bytes: Uint8Array;
+    if (request.body && typeof request.body.getReader === 'function') {
+      const reader = request.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          total += value.byteLength;
+          if (total > MAX_BODY_BYTES) {
+            await reader.cancel().catch(() => { /* ignore */ });
+            return { ok: false, status: 413, code: 'body_too_large' };
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    } else {
+      const text = await request.text();
+      bytes = new TextEncoder().encode(text);
+      if (bytes.byteLength > MAX_BODY_BYTES) {
+        return { ok: false, status: 413, code: 'body_too_large' };
+      }
+    }
+
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
     if (!text.trim()) return { ok: true, body: {} };
     try {
       const parsed = JSON.parse(text) as unknown;
@@ -462,11 +519,103 @@ export function createWorker(opts: WorkerOptions = {}) {
         return json(request, env, { user: await publicUser(store, updated) });
       }
 
+      /* ---------------- session lifecycle ---------------- */
+      if (pathname === '/api/logout' && method === 'POST') {
+        const token = bearerToken(request);
+        if (!token) return error(request, env, 401, 'unauthorized');
+        const revoked = await store.revokeSessionByTokenHash(await hashToken(token), now);
+        if (!revoked) return error(request, env, 401, 'unauthorized');
+        return json(request, env, { ok: true });
+      }
+
+      if (pathname === '/api/sessions/revoke-all' && method === 'POST') {
+        const user = await authUser(store, request, now);
+        if (!user) return error(request, env, 401, 'unauthorized');
+        const revoked = await store.revokeAllUserSessions(user.id, now);
+        return json(request, env, { ok: true, revoked });
+      }
+
+      /* ---------------- moderation reports ---------------- */
+      if (pathname === '/api/reports' && method === 'POST') {
+        const user = await authUser(store, request, now);
+        if (!user) return error(request, env, 401, 'unauthorized');
+        const ipRetry = rateLimited(`report-ip:${clientIp(request)}`, now, 600_000, 20);
+        const userRetry = rateLimited(`report-u:${user.id}`, now, 600_000, 10);
+        const retryAfterMs = Math.max(ipRetry, userRetry);
+        if (retryAfterMs > 0) return error(request, env, 429, 'rate_limited', { retryAfterMs });
+        const parsed = await readBody(request);
+        if (!parsed.ok) return error(request, env, parsed.status, parsed.code);
+        const category = parsed.body['category'];
+        if (typeof category !== 'string' || !REPORT_CATEGORIES.has(category)) {
+          return error(request, env, 400, 'invalid_category');
+        }
+        const reportedId = typeof parsed.body['reportedId'] === 'string' && parsed.body['reportedId'].trim()
+          ? parsed.body['reportedId'].trim().slice(0, 80)
+          : null;
+        if (reportedId === user.id) {
+          return error(request, env, 400, 'cannot_report_self');
+        }
+        const tableCode = typeof parsed.body['tableCode'] === 'string' && /^[A-Za-z0-9-]{1,16}$/.test(parsed.body['tableCode'].trim())
+          ? parsed.body['tableCode'].trim().toUpperCase()
+          : null;
+        const gameId = typeof parsed.body['gameId'] === 'string' && parsed.body['gameId'].trim()
+          ? parsed.body['gameId'].trim().slice(0, 80)
+          : null;
+        const rawDetail = parsed.body['detail'];
+        let detail: string | null = null;
+        if (rawDetail !== undefined && rawDetail !== null) {
+          if (typeof rawDetail !== 'string') return error(request, env, 400, 'invalid_detail');
+          const cleaned = rawDetail.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+          if ([...cleaned].length > MAX_REPORT_DETAIL_CHARS) {
+            return error(request, env, 400, 'detail_too_long');
+          }
+          detail = cleaned || null;
+        }
+        const id = crypto.randomUUID();
+        await store.createReport({
+          id,
+          reporterId: user.id,
+          reportedId,
+          gameId,
+          tableCode,
+          category: category as 'cheating' | 'abuse' | 'spam' | 'other',
+          detail,
+          createdAt: now,
+        });
+        return json(request, env, { ok: true, id }, 201);
+      }
+
+      /* ---------------- authenticated game history ---------------- */
+      if (pathname === '/api/games' && method === 'GET') {
+        const user = await authUser(store, request, now);
+        if (!user) return error(request, env, 401, 'unauthorized');
+        const limitRaw = Number(url.searchParams.get('limit') ?? 20);
+        const offsetRaw = Number(url.searchParams.get('offset') ?? 0);
+        const limit = Number.isInteger(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 50) : 20;
+        const offset = Number.isInteger(offsetRaw) && offsetRaw >= 0 ? offsetRaw : 0;
+        const games = await store.listUserGames(user.id, limit, offset);
+        return json(request, env, { games, limit, offset });
+      }
+
+      const gameMatch = /^\/api\/games\/([A-Za-z0-9_-]{1,80})$/.exec(pathname);
+      if (gameMatch && method === 'GET') {
+        const user = await authUser(store, request, now);
+        if (!user) return error(request, env, 401, 'unauthorized');
+        const game = await store.getGame(gameMatch[1]!);
+        if (!game) return error(request, env, 404, 'game_not_found');
+        if (game.whiteId !== user.id && game.blackId !== user.id) {
+          return error(request, env, 403, 'forbidden');
+        }
+        return json(request, env, { game });
+      }
+
       /* ---------------- tables: create / lobby ---------------- */
       if (pathname === '/api/tables' && method === 'POST') {
         const user = await authUser(store, request, now);
         if (!user) return error(request, env, 401, 'unauthorized');
-        const retryAfterMs = rateLimited(`table:${clientIp(request)}`, now, 600_000, 60);
+        const ipRetry = rateLimited(`table:${clientIp(request)}`, now, 600_000, 60);
+        const userRetry = rateLimited(`table-u:${user.id}`, now, 600_000, 20);
+        const retryAfterMs = Math.max(ipRetry, userRetry);
         if (retryAfterMs > 0) return error(request, env, 429, 'rate_limited', { retryAfterMs });
         const parsed = await readBody(request);
         if (!parsed.ok) return error(request, env, parsed.status, parsed.code);
@@ -565,22 +714,58 @@ export function createWorker(opts: WorkerOptions = {}) {
         });
       }
 
-      /* ---------------- table detail / websocket ---------------- */
-      const tableMatch = /^\/api\/tables\/([A-Za-z0-9-]+)(\/ws)?$/.exec(pathname);
+      /* ---------------- table detail / ws-ticket / websocket ---------------- */
+      const tableMatch = /^\/api\/tables\/([A-Za-z0-9-]+)(\/ws-ticket|\/ws)?$/.exec(pathname);
       if (tableMatch) {
         const code = tableMatch[1]!.toUpperCase();
-        const isWs = tableMatch[2] === '/ws';
+        const sub = tableMatch[2] ?? '';
 
-        if (!isWs && method === 'GET') {
+        if (!sub && method === 'GET') {
           const detail = await store.getTableDetail(code);
           if (!detail) return error(request, env, 404, 'table_not_found');
           return json(request, env, { table: tableShape(detail) });
         }
 
-        if (isWs && method === 'GET') {
+        if (sub === '/ws-ticket' && method === 'POST') {
+          const user = await authUser(store, request, now);
+          if (!user) return error(request, env, 401, 'unauthorized');
+          const ipRetry = rateLimited(`wstk-ip:${clientIp(request)}`, now, 60_000, 60);
+          const userRetry = rateLimited(`wstk-u:${user.id}`, now, 60_000, 30);
+          const retryAfterMs = Math.max(ipRetry, userRetry);
+          if (retryAfterMs > 0) return error(request, env, 429, 'rate_limited', { retryAfterMs });
+          const parsed = await readBody(request);
+          if (!parsed.ok) return error(request, env, parsed.status, parsed.code);
+          const seatParam = parsed.body['seat'] ?? 'spectator';
+          if (seatParam !== 'white' && seatParam !== 'black' && seatParam !== 'spectator') {
+            return error(request, env, 400, 'invalid_seat');
+          }
+          const table = await store.getTable(code);
+          if (!table) return error(request, env, 404, 'table_not_found');
+          if (table.state === 'closed') return error(request, env, 410, 'table_closed');
+          const ticket = generateToken();
+          const expiresAt = now + WS_TICKET_TTL_MS;
+          await store.createWsTicket({
+            tokenHash: await hashToken(ticket),
+            userId: user.id,
+            tableCode: code,
+            seat: seatParam,
+            expiresAt,
+            createdAt: now,
+          });
+          return json(request, env, { ticket, expiresAt }, 201);
+        }
+
+        if (sub === '/ws' && method === 'GET') {
           if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
             return error(request, env, 426, 'expected_websocket_upgrade');
           }
+          // Reject cross-origin browser WebSocket upgrades.
+          if (request.headers.get('Origin') && !allowedOrigin(request, env)) {
+            return error(request, env, 403, 'invalid_origin');
+          }
+          const wsIpRetry = rateLimited(`ws-ip:${clientIp(request)}`, now, 60_000, 60);
+          if (wsIpRetry > 0) return error(request, env, 429, 'rate_limited', { retryAfterMs: wsIpRetry });
+
           const version = url.searchParams.get('v');
           if (version !== null && version !== '1') {
             return error(request, env, 400, 'unsupported_version');
@@ -589,14 +774,22 @@ export function createWorker(opts: WorkerOptions = {}) {
           if (seatParam !== 'white' && seatParam !== 'black' && seatParam !== 'spectator') {
             return error(request, env, 400, 'invalid_seat');
           }
+          // Reject long-lived session tokens in WebSocket URLs.
+          if (url.searchParams.has('token')) {
+            return error(request, env, 400, 'use_ws_ticket');
+          }
           const roomMeta = await store.getRoomMeta(code);
           if (!roomMeta) return error(request, env, 404, 'table_not_found');
           if (roomMeta.state === 'closed') return error(request, env, 410, 'table_closed');
 
-          const token = url.searchParams.get('token') ?? bearerToken(request);
+          const ticket = url.searchParams.get('ticket');
+          const bearer = bearerToken(request);
           let user: UserRecord | null = null;
-          if (token) {
-            user = await store.getUserByTokenHash(await hashToken(token), now);
+          if (ticket) {
+            user = await store.consumeWsTicket(await hashToken(ticket), code, seatParam, now);
+            if (!user) return error(request, env, 401, 'invalid_ws_ticket');
+          } else if (bearer) {
+            user = await store.getUserByTokenHash(await hashToken(bearer), now);
             if (!user) return error(request, env, 401, 'unauthorized');
           }
           if (!user && seatParam !== 'spectator') {

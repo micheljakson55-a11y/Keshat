@@ -51,6 +51,12 @@ class MockCache {
     const hit = this.store.get(this.keyOf(key, opts?.ignoreSearch));
     return hit?.clone();
   }
+  async keys(): Promise<Array<{ url: string }>> {
+    return [...this.store.keys()].map((k) => ({ url: `${ORIGIN}${k}` }));
+  }
+  async delete(key: string | { url: string }): Promise<boolean> {
+    return this.store.delete(this.keyOf(key));
+  }
   async add(url: string): Promise<void> {
     throw new Error(`cache.add not expected in this SW (${url})`);
   }
@@ -190,7 +196,7 @@ describe('service worker precache (one online visit → offline boot)', () => {
     await harness.dispatch('install', {});
 
     expect(harness.skipWaitingCalled()).toBe(true);
-    expect(await harness.storage.keys()).toEqual(['keshat-v9']);
+    expect(await harness.storage.keys()).toEqual(['keshat-v10']);
     const paths = await cachedPaths(harness);
     expect(paths).toEqual(
       expect.arrayContaining([
@@ -280,7 +286,7 @@ describe('service worker updates and fetch strategy', () => {
     await harness.dispatch('install', {});
     await harness.dispatch('activate', {});
     expect((await harness.storage.keys()).sort()).toEqual([
-      'keshat-v9',
+      'keshat-v10',
       'someone-elses-cache',
     ]);
     expect(harness.claimCalled()).toBe(true);
@@ -325,5 +331,40 @@ describe('service worker updates and fetch strategy', () => {
     const harness = loadServiceWorker();
     await harness.dispatch('message', { data: { type: 'SKIP_WAITING' } });
     expect(harness.skipWaitingCalled()).toBe(true);
+  });
+
+  it('never intercepts or caches /api/me, /api/tables, or /api/tables/:code across users', async () => {
+    const harness = loadServiceWorker();
+    serveApp(harness);
+    await harness.dispatch('install', {});
+    await harness.dispatch('activate', {});
+
+    const apiPaths = [
+      `${ORIGIN}/api/me`,
+      `${ORIGIN}/api/tables`,
+      `${ORIGIN}/api/tables/ABC234`,
+      `${ORIGIN}/api/games`,
+    ];
+    for (const url of apiPaths) {
+      // Returning null means event.respondWith was NOT called — request goes straight to network.
+      expect(await harness.fetchEvent({ url, method: 'GET' })).toBeNull();
+    }
+    const cache = await harness.storage.open('keshat-v10');
+    const storedKeys = [...cache.store.keys()];
+    expect(storedKeys.some((k) => k.startsWith('/api/'))).toBe(false);
+  });
+
+  it('activate purges legacy /api/* entries from the active cache', async () => {
+    const harness = loadServiceWorker();
+    serveApp(harness);
+    const cache = await harness.storage.open('keshat-v10');
+    await cache.put('/api/me', new Response('{"user":"alice"}', { status: 200 }));
+    await cache.put('/api/tables', new Response('{"tables":[]}', { status: 200 }));
+    await cache.put('/assets/keep.js', new Response('ok', { status: 200 }));
+
+    await harness.dispatch('activate', {});
+    expect(await cache.match('/api/me')).toBeUndefined();
+    expect(await cache.match('/api/tables')).toBeUndefined();
+    expect(await cache.match('/assets/keep.js')).toBeDefined();
   });
 });

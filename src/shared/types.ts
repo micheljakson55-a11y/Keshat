@@ -156,6 +156,8 @@ export interface GameState {
   clock: ClockState;
   /** Side that has an outstanding draw offer, if any. */
   drawOfferBy: Color | null;
+  /** Ply count at which each side's draw offer was last declined (for cooldown). */
+  drawLastDeclinedAtPly?: { white: number | null; black: number | null };
   /**
    * Side that has an outstanding takeback (تراجع) request, if any. The
    * opponent may accept (rewind to before the requester's last move),
@@ -203,6 +205,7 @@ export type GameErrorCode =
   | 'not_timed_out'
   | 'no_draw_offer'
   | 'draw_already_offered'
+  | 'draw_cooldown'
   | 'cannot_accept_own_draw_offer'
   | 'no_takeback_offer'
   | 'takeback_already_offered'

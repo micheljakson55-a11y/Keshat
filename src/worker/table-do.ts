@@ -69,17 +69,36 @@ export class TableDO {
     return this.env.DB ? new D1Store(this.env.DB) : null;
   }
 
+  private persistFailures = 0;
+
   private persist(): Promise<void> {
-    // Serialize writes so a fire-and-forget onChange persist can never
-    // land after (and overwrite) a newer explicit persist.
+    // Serialize writes so an older fire-and-forget persist can never
+    // overwrite a newer state. Critically, swallow errors on the chain
+    // itself so a single transient storage failure never poisons all
+    // subsequent writes.
     this.persistChain = this.persistChain.then(async () => {
       if (!this.room) return;
-      await this.state.storage.put(ROOM_KEY, this.room.serialize());
-      const alarmAt = this.room.nextAlarmAt();
-      if (alarmAt !== null) {
-        await this.state.storage.setAlarm(Math.max(alarmAt, Date.now() + 250));
-      } else {
-        await this.state.storage.deleteAlarm();
+      try {
+        await this.state.storage.put(ROOM_KEY, this.room.serialize());
+        this.persistFailures = 0;
+        const alarmAt = this.room.nextAlarmAt();
+        if (alarmAt !== null) {
+          await this.state.storage.setAlarm(Math.max(alarmAt, Date.now() + 250));
+        } else {
+          await this.state.storage.deleteAlarm();
+        }
+      } catch (err) {
+        this.persistFailures += 1;
+        console.error(`keshat table-do persist failed (attempt ${this.persistFailures})`, err);
+        // Bounded retry alarm so transient DO storage hiccups self-heal.
+        if (this.persistFailures <= 5) {
+          const retryMs = Math.min(30_000, 500 * 2 ** (this.persistFailures - 1));
+          try {
+            await this.state.storage.setAlarm(Date.now() + retryMs);
+          } catch {
+            /* storage unavailable; next mutation retries */
+          }
+        }
       }
     });
     return this.persistChain;

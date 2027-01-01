@@ -115,6 +115,26 @@ export interface QuickMatchQuery {
   createdAfter?: number;
 }
 
+export interface WsTicketRecord {
+  tokenHash: string;
+  userId: string;
+  tableCode: string;
+  seat: SeatColor | 'spectator';
+  expiresAt: number;
+  createdAt: number;
+}
+
+export interface ReportRecord {
+  id: string;
+  reporterId: string;
+  reportedId: string | null;
+  gameId: string | null;
+  tableCode: string | null;
+  category: 'cheating' | 'abuse' | 'spam' | 'other';
+  detail: string | null;
+  createdAt: number;
+}
+
 export interface Store {
   createUser(user: UserRecord): Promise<void>;
   getUserById(id: string): Promise<UserRecord | null>;
@@ -137,6 +157,22 @@ export interface Store {
   ): Promise<void>;
   /** Resolve a session token hash to its user; null if unknown/expired/revoked. */
   getUserByTokenHash(tokenHash: string, nowMs: number): Promise<UserRecord | null>;
+  revokeSessionByTokenHash(tokenHash: string, nowMs: number): Promise<boolean>;
+  revokeAllUserSessions(userId: string, nowMs: number): Promise<number>;
+
+  createWsTicket(ticket: WsTicketRecord): Promise<void>;
+  /**
+   * Atomically consume a single-use WS ticket bound to tableCode and seat.
+   * Returns the owning user if valid and unconsumed, otherwise null.
+   */
+  consumeWsTicket(
+    tokenHash: string,
+    tableCode: string,
+    seat: SeatColor | 'spectator',
+    nowMs: number,
+  ): Promise<UserRecord | null>;
+
+  createReport(report: ReportRecord): Promise<void>;
 
   getRatings(userId: string): Promise<CategoryRatings>;
   getRatingDetail(userId: string, category: TimeControlCategory): Promise<RatingDetail>;
@@ -170,6 +206,7 @@ export interface Store {
     blackRating: RatingDetail | null,
   ): Promise<void>;
   getGame(id: string): Promise<GameRecord | null>;
+  listUserGames(userId: string, limit: number, offset: number): Promise<GameRecord[]>;
 }
 
 const CATEGORIES: TimeControlCategory[] = ['bullet', 'blitz', 'rapid', 'classical'];
@@ -196,6 +233,8 @@ interface SessionRow {
 export class MemoryStore implements Store {
   readonly users = new Map<string, UserRecord>();
   readonly sessions = new Map<string, SessionRow>(); // tokenHash -> row
+  readonly wsTickets = new Map<string, WsTicketRecord & { usedAt: number | null }>();
+  readonly reports: ReportRecord[] = [];
   readonly ratings = new Map<string, Record<TimeControlCategory, RatingDetail>>();
   readonly tables = new Map<string, TableMetaRecord>();
   readonly games = new Map<string, GameRecord>();
@@ -262,6 +301,52 @@ export class MemoryStore implements Store {
     if (!session || session.revokedAt !== null) return null;
     if (session.expiresAt !== null && session.expiresAt <= nowMs) return null;
     return this.getUserById(session.userId);
+  }
+
+  async revokeSessionByTokenHash(tokenHash: string, nowMs: number): Promise<boolean> {
+    const session = this.sessions.get(tokenHash);
+    if (!session || session.revokedAt !== null) return false;
+    session.revokedAt = nowMs;
+    return true;
+  }
+
+  async revokeAllUserSessions(userId: string, nowMs: number): Promise<number> {
+    let count = 0;
+    for (const session of this.sessions.values()) {
+      if (session.userId === userId && session.revokedAt === null) {
+        session.revokedAt = nowMs;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async createWsTicket(ticket: WsTicketRecord): Promise<void> {
+    this.wsTickets.set(ticket.tokenHash, { ...ticket, usedAt: null });
+    if (this.wsTickets.size > 5000) {
+      const now = ticket.createdAt;
+      for (const [k, v] of this.wsTickets) {
+        if (v.expiresAt <= now || v.usedAt !== null) this.wsTickets.delete(k);
+      }
+    }
+  }
+
+  async consumeWsTicket(
+    tokenHash: string,
+    tableCode: string,
+    seat: SeatColor | 'spectator',
+    nowMs: number,
+  ): Promise<UserRecord | null> {
+    const ticket = this.wsTickets.get(tokenHash);
+    if (!ticket) return null;
+    if (ticket.usedAt !== null || ticket.expiresAt <= nowMs) return null;
+    if (ticket.tableCode !== tableCode || ticket.seat !== seat) return null;
+    ticket.usedAt = nowMs;
+    return this.getUserById(ticket.userId);
+  }
+
+  async createReport(report: ReportRecord): Promise<void> {
+    this.reports.push({ ...report });
   }
 
   async getRatings(userId: string): Promise<CategoryRatings> {
@@ -383,6 +468,14 @@ export class MemoryStore implements Store {
   async getGame(id: string): Promise<GameRecord | null> {
     const game = this.games.get(id);
     return game ? { ...game } : null;
+  }
+
+  async listUserGames(userId: string, limit: number, offset: number): Promise<GameRecord[]> {
+    return [...this.games.values()]
+      .filter((g) => g.whiteId === userId || g.blackId === userId)
+      .sort((a, b) => b.endedAt - a.endedAt)
+      .slice(offset, offset + limit)
+      .map((g) => ({ ...g }));
   }
 }
 
@@ -574,6 +667,93 @@ export class D1Store implements Store {
       .bind(tokenHash, nowMs)
       .first<Row>();
     return row ? rowToUser(row) : null;
+  }
+
+  async revokeSessionByTokenHash(tokenHash: string, nowMs: number): Promise<boolean> {
+    const result = await this.db
+      .prepare(
+        `UPDATE sessions SET revoked_at = ?
+         WHERE token_hash = ? AND revoked_at IS NULL`,
+      )
+      .bind(nowMs, tokenHash)
+      .run();
+    return (result.meta?.changes ?? 0) > 0;
+  }
+
+  async revokeAllUserSessions(userId: string, nowMs: number): Promise<number> {
+    const result = await this.db
+      .prepare(
+        `UPDATE sessions SET revoked_at = ?
+         WHERE user_id = ? AND revoked_at IS NULL`,
+      )
+      .bind(nowMs, userId)
+      .run();
+    return result.meta?.changes ?? 0;
+  }
+
+  async createWsTicket(ticket: WsTicketRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO ws_tickets (token_hash, user_id, table_code, seat, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        ticket.tokenHash,
+        ticket.userId,
+        ticket.tableCode,
+        ticket.seat,
+        ticket.expiresAt,
+        ticket.createdAt,
+      )
+      .run();
+    // Opportunistic cleanup of expired/used tickets keeps the table tiny.
+    await this.db
+      .prepare('DELETE FROM ws_tickets WHERE expires_at <= ? OR used_at IS NOT NULL')
+      .bind(ticket.createdAt - 60_000)
+      .run()
+      .catch(() => { /* best effort */ });
+  }
+
+  async consumeWsTicket(
+    tokenHash: string,
+    tableCode: string,
+    seat: SeatColor | 'spectator',
+    nowMs: number,
+  ): Promise<UserRecord | null> {
+    // Atomic single-use consumption across Worker isolates: only one caller
+    // can transition used_at from NULL -> nowMs (or match changes === 1).
+    const row = await this.db
+      .prepare(
+        `UPDATE ws_tickets SET used_at = ?
+         WHERE token_hash = ? AND table_code = ? AND seat = ?
+           AND used_at IS NULL AND expires_at > ?
+         RETURNING user_id`,
+      )
+      .bind(nowMs, tokenHash, tableCode, seat, nowMs)
+      .first<Row>();
+    const userId = row ? str(row, 'user_id') : null;
+    if (!userId) return null;
+    return this.getUserById(userId);
+  }
+
+  async createReport(report: ReportRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO reports (id, reporter_id, reported_id, game_id, table_id, category, detail, status, created_at)
+         VALUES (?, ?, ?, ?, (SELECT id FROM tables_meta WHERE id = ? OR join_code = ? LIMIT 1), ?, ?, 'open', ?)`,
+      )
+      .bind(
+        report.id,
+        report.reporterId,
+        report.reportedId,
+        report.gameId,
+        report.tableCode,
+        report.tableCode,
+        report.category,
+        report.detail,
+        report.createdAt,
+      )
+      .run();
   }
 
   async getRatings(userId: string): Promise<CategoryRatings> {
@@ -822,9 +1002,7 @@ export class D1Store implements Store {
     await this.db.batch(statements);
   }
 
-  async getGame(id: string): Promise<GameRecord | null> {
-    const row = await this.db.prepare('SELECT * FROM games WHERE id = ?').bind(id).first<Row>();
-    if (!row) return null;
+  private rowToGame(row: Row): GameRecord {
     return {
       id: str(row, 'id') ?? '',
       tableCode: str(row, 'table_id') ?? '',
@@ -846,5 +1024,22 @@ export class D1Store implements Store {
       startedAt: num(row, 'started_at') ?? 0,
       endedAt: num(row, 'ended_at') ?? 0,
     };
+  }
+
+  async getGame(id: string): Promise<GameRecord | null> {
+    const row = await this.db.prepare('SELECT * FROM games WHERE id = ?').bind(id).first<Row>();
+    return row ? this.rowToGame(row) : null;
+  }
+
+  async listUserGames(userId: string, limit: number, offset: number): Promise<GameRecord[]> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT * FROM games
+         WHERE white_id = ? OR black_id = ?
+         ORDER BY ended_at DESC LIMIT ? OFFSET ?`,
+      )
+      .bind(userId, userId, limit, offset)
+      .all<Row>();
+    return results.map((row) => this.rowToGame(row));
   }
 }

@@ -44,6 +44,9 @@ export const TAKEBACK_COOLDOWN_MS = 30_000;
 /** …and how long a request stays open before it expires unanswered. */
 export const TAKEBACK_OFFER_TTL_MS = 30_000;
 
+/** Minimum half-moves (plies) before re-offering a draw after a decline. */
+export const DRAW_COOLDOWN_PLIES = 10;
+
 const SQUARE_RE = /^[a-h][1-8]$/;
 const PROMOTIONS = ['q', 'r', 'b', 'n'] as const;
 
@@ -53,9 +56,9 @@ const PROMOTIONS = ['q', 'r', 'b', 'n'] as const;
 
 function clone(state: GameState): GameState {
   const next = structuredClone(state);
-  // States stored before takeback existed lack these fields; every action
-  // starts from a clone, so filling defaults here keeps the invariant
-  // "a GameState always carries takeback bookkeeping" everywhere.
+  // States stored before takeback/draw-cooldown existed lack these fields;
+  // filling defaults here keeps invariants consistent everywhere.
+  next.drawLastDeclinedAtPly ??= { white: null, black: null };
   next.takebackOfferBy ??= null;
   next.takebackOfferedAtMs ??= null;
   next.takebackRequests ??= { white: 0, black: 0 };
@@ -243,6 +246,7 @@ export function createGame(opts: CreateGameOptions): GameState {
       running: null,
     },
     drawOfferBy: null,
+    drawLastDeclinedAtPly: { white: null, black: null },
     takebackOfferBy: null,
     takebackOfferedAtMs: null,
     takebackRequests: { white: 0, black: 0 },
@@ -382,7 +386,10 @@ export function applyMove(
   next.fen = played.after;
   next.turn = fromChessColor(chess.turn());
   // Moving instead of accepting a draw offer declines it implicitly.
-  if (next.drawOfferBy && next.drawOfferBy !== color) next.drawOfferBy = null;
+  if (next.drawOfferBy && next.drawOfferBy !== color) {
+    next.drawLastDeclinedAtPly![next.drawOfferBy] = next.moves.length;
+    next.drawOfferBy = null;
+  }
   // Any move cancels a pending takeback request, whoever made it: the
   // position it asked to rewind to no longer exists.
   next.takebackOfferBy = null;
@@ -460,6 +467,10 @@ export function offerDraw(state: GameState, playerId: string, nowMs: number): Ga
     finish(next, null, 'draw_agreement', nowMs);
     return { ok: true, state: next };
   }
+  const declinedAtPly = next.drawLastDeclinedAtPly?.[color] ?? null;
+  if (declinedAtPly !== null && next.moves.length - declinedAtPly < DRAW_COOLDOWN_PLIES) {
+    return fail(next, 'draw_cooldown', `Wait ${DRAW_COOLDOWN_PLIES} plies before offering a draw again`);
+  }
   next.drawOfferBy = color;
   return { ok: true, state: next };
 }
@@ -486,6 +497,9 @@ export function declineDraw(state: GameState, playerId: string): GameActionResul
   const color = colorOfPlayer(next, playerId);
   if (!color) return fail(next, 'not_a_player', 'Player is not seated in this game');
   if (!next.drawOfferBy) return fail(next, 'no_draw_offer', 'No draw offer to decline');
+  if (next.drawOfferBy !== color) {
+    next.drawLastDeclinedAtPly![next.drawOfferBy] = next.moves.length;
+  }
   next.drawOfferBy = null;
   return { ok: true, state: next };
 }
@@ -898,6 +912,7 @@ export function deserializeGame(
   // Games stored before takeback existed lack its bookkeeping; default it
   // rather than declaring a live game corrupt. Present-but-wrong values
   // are still validated (and rejected) below.
+  s.drawLastDeclinedAtPly ??= { white: null, black: null };
   s.takebackOfferBy ??= null;
   s.takebackOfferedAtMs ??= null;
   s.takebackRequests ??= { white: 0, black: 0 };

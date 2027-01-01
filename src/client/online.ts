@@ -290,6 +290,82 @@ export async function quickMatch(input: {
   return api('/api/quickmatch', { method: 'POST', body: JSON.stringify(input) }, true);
 }
 
+export async function requestWsTicket(code: string, seat: Seat): Promise<string> {
+  const data = await api<{ ticket: string; expiresAt: number }>(
+    `/api/tables/${encodeURIComponent(code)}/ws-ticket`,
+    { method: 'POST', body: JSON.stringify({ seat }) },
+    true,
+  );
+  return data.ticket;
+}
+
+export async function logout(): Promise<void> {
+  if (storedToken()) {
+    await api('/api/logout', { method: 'POST' }, true).catch(() => { /* clear local even if offline */ });
+  }
+  clearIdentity();
+}
+
+export async function revokeAllSessions(): Promise<void> {
+  if (storedToken()) {
+    await api('/api/sessions/revoke-all', { method: 'POST' }, true).catch(() => { /* ignore */ });
+  }
+  clearIdentity();
+}
+
+export type ReportCategory = 'cheating' | 'abuse' | 'spam' | 'other';
+
+export async function submitReport(input: {
+  reportedId?: string | null;
+  tableCode?: string | null;
+  gameId?: string | null;
+  category: ReportCategory;
+  detail?: string;
+}): Promise<{ ok: boolean; id: string }> {
+  return api('/api/reports', { method: 'POST', body: JSON.stringify(input) }, true);
+}
+
+export interface ServerGameRecord {
+  id: string;
+  tableCode: string;
+  whiteId: string | null;
+  blackId: string | null;
+  category: string;
+  initialMs: number | null;
+  incrementMs: number;
+  rated: boolean;
+  result: '1-0' | '0-1' | '1/2-1/2' | '*';
+  reason: string;
+  pgn: string;
+  finalFen: string | null;
+  plyCount: number;
+  whiteRatingBefore: number | null;
+  whiteRatingAfter: number | null;
+  blackRatingBefore: number | null;
+  blackRatingAfter: number | null;
+  startedAt: number;
+  endedAt: number;
+}
+
+export async function listServerGames(limit = 20, offset = 0): Promise<ServerGameRecord[]> {
+  if (!storedToken()) return [];
+  const data = await api<{ games: ServerGameRecord[] }>(
+    `/api/games?limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`,
+    {},
+    true,
+  );
+  return Array.isArray(data.games) ? data.games : [];
+}
+
+export async function getServerGame(id: string): Promise<ServerGameRecord> {
+  const data = await api<{ game: ServerGameRecord }>(
+    `/api/games/${encodeURIComponent(id)}`,
+    {},
+    true,
+  );
+  return data.game;
+}
+
 /** Invite link a friend opens straight into the table. */
 export function inviteUrl(code: string): string {
   return `${window.location.origin}/?table=${encodeURIComponent(code)}`;
@@ -375,10 +451,34 @@ export class TableConnection {
   }
 
   private openSocket(): void {
-    const token = storedToken() ?? '';
+    void this.connectWithTicket();
+  }
+
+  private async connectWithTicket(): Promise<void> {
+    if (this.intentionalClose) return;
+    this.setStatus(this.attempts === 0 ? 'connecting' : 'reconnecting');
+
+    const token = storedToken();
+    let ticketQuery = '';
+    if (token) {
+      try {
+        const ticket = await requestWsTicket(this.code, this.seat);
+        if (this.intentionalClose) return;
+        ticketQuery = `&ticket=${encodeURIComponent(ticket)}`;
+      } catch (err) {
+        if (this.intentionalClose) return;
+        if (err instanceof OnlineError && (err.status === 401 || err.status === 403 || err.status === 404 || err.status === 410)) {
+          this.setStatus('failed', { code: err.status === 401 ? 4001 : 4005, reason: err.code });
+          return;
+        }
+        this.scheduleReconnect();
+        return;
+      }
+    }
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/api/tables/${encodeURIComponent(this.code)}/ws`
-      + `?token=${encodeURIComponent(token)}&seat=${this.seat}&v=1`;
+      + `?seat=${this.seat}&v=1${ticketQuery}`;
     let ws: WebSocket;
     try {
       ws = new WebSocket(url);
@@ -387,7 +487,6 @@ export class TableConnection {
       return;
     }
     this.ws = ws;
-    this.setStatus(this.attempts === 0 ? 'connecting' : 'reconnecting');
 
     ws.addEventListener('open', () => {
       if (this.ws !== ws) return;

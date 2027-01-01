@@ -177,6 +177,23 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id, kind);
 
+-- ---------------------------------------------------------------------------
+-- ws_tickets: short-lived, single-use WebSocket connection tickets bound to
+-- a user, table code, and requested seat. Only SHA-256 hashes are stored;
+-- consumption is atomic via conditional UPDATE/DELETE across isolates.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ws_tickets (
+    token_hash  TEXT PRIMARY KEY,                 -- SHA-256 hex of raw ticket
+    user_id     TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    table_code  TEXT NOT NULL,
+    seat        TEXT NOT NULL CHECK (seat IN ('white', 'black', 'spectator')),
+    expires_at  INTEGER NOT NULL,
+    used_at     INTEGER,
+    created_at  INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ws_tickets_expires ON ws_tickets (expires_at);
+
 -- Migration for a database created before host_seat/is_quick existed
 -- (fresh installs get them from the CREATE TABLE above; do not run both):
 --   ALTER TABLE tables_meta ADD COLUMN host_seat TEXT NOT NULL DEFAULT 'white';

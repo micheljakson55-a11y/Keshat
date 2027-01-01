@@ -14,9 +14,10 @@ import { flagHtml, hydrateFlags, pickerCountries, isCountryCode } from './countr
 import {
   TableConnection, ensureGuest, listTables, createTable, getTable, quickMatch,
   inviteUrl, inviteShareText, whatsappShareUrl, syncProfileIfGuest, storedUser,
+  storedToken, logout, submitReport, listServerGames,
   OnlineError,
   type Seat, type SeatColor, type TableSummary, type TableInfo, type OnlineGame,
-  type OnlineChatEntry, type OnlinePlayer, type ConnectionStatus,
+  type OnlineChatEntry, type OnlinePlayer, type ConnectionStatus, type ServerGameRecord,
 } from './online';
 import { VoiceCall, type VoiceSignal, type VoiceState, type VoiceFailure } from './voice';
 
@@ -187,7 +188,28 @@ let menuOpen = (() => {
 })();
 let stripExpanded = false;
 
-interface ChatMsg { from: 'me' | 'them'; name: string; text: string; country?: string; pending?: boolean }
+interface ChatMsg { from: 'me' | 'them'; name: string; text: string; country?: string; pending?: boolean; senderId?: string }
+
+const MUTED_KEY = 'keshat-muted-players-v1';
+const mutedPlayers = new Set<string>(
+  (() => {
+    try {
+      const raw = localStorage.getItem(MUTED_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : [];
+    } catch { return []; }
+  })(),
+);
+function saveMutedPlayers(): void {
+  try { localStorage.setItem(MUTED_KEY, JSON.stringify([...mutedPlayers])); } catch { /* ignore */ }
+}
+function opponentOnlineId(): string | null {
+  if (!online) return null;
+  const seat = mySeatColor();
+  if (!seat) return null;
+  const oppSeat: SeatColor = seat === 'w' ? 'black' : 'white';
+  return online.table?.seats[oppSeat]?.id ?? null;
+}
 const chatMsgs: ChatMsg[] = [];
 
 /* ---------------- online (Phase 2) state ----------------
@@ -1841,13 +1863,16 @@ function pushOnlineChat(entry: OnlineChatEntry): void {
       return; // server echo of our optimistic message
     }
   }
+  const senderId = entry.from?.id;
   const msg: ChatMsg = {
-    from: entry.from?.id && entry.from.id === online.myUserId ? 'me' : 'them',
+    from: senderId && senderId === online.myUserId ? 'me' : 'them',
     name: entry.from?.name ?? L('guest'),
     text: entry.text ?? '',
     country: entry.from?.country ?? '',
+    senderId,
   };
   onlineChat.push(msg);
+  if (msg.from === 'them' && senderId && mutedPlayers.has(senderId)) return;
   const log = document.querySelector<HTMLElement>('#chat-log[data-online="1"]');
   if (log) {
     log.insertAdjacentHTML('beforeend',
@@ -2435,6 +2460,7 @@ function voiceStatusText(): string {
     if (online.remoteMuted) parts.push(L('voicePeerMuted'));
     return parts.join(' ');
   }
+  if (online.voiceState === 'ended') return L('voicePeerLeft');
   if (online.opponentVoiceWaiting) return L('voicePeerJoined');
   return L('voiceIdleNote');
 }
@@ -3227,10 +3253,15 @@ function renderChatTab(body: HTMLElement): void {
   if (!onlineMode && chatMsgs.length === 0) {
     chatMsgs.push({ from: 'them', name: botDisplayName(), text: L('welcomeChat') });
   }
-  const msgs = onlineMode ? onlineChat : chatMsgs;
+  const oppId = onlineMode ? opponentOnlineId() : null;
+  const oppMuted = oppId ? mutedPlayers.has(oppId) : false;
+  const rawMsgs = onlineMode ? onlineChat : chatMsgs;
+  const msgs = onlineMode
+    ? rawMsgs.filter((m) => m.from === 'me' || !m.senderId || !mutedPlayers.has(m.senderId))
+    : rawMsgs;
   body.innerHTML = `
     <div class="chat-wrap">
-      <div class="chat-log" id="chat-log" ${onlineMode ? 'data-online="1"' : ''}>
+      <div class="chat-log" id="chat-log" role="log" aria-live="polite" ${onlineMode ? 'data-online="1"' : ''}>
         ${msgs.length === 0
           ? `<div class="empty">${esc(L('onlineChatEmpty'))}</div>`
           : msgs.map((m) => `<div class="msg ${m.from}"><span class="from"><span dir="auto">${esc(m.name)}</span>${flagHtml(m.country ?? '', settings.lang)}</span>${esc(m.text)}</div>`).join('')}
@@ -3245,7 +3276,11 @@ function renderChatTab(body: HTMLElement): void {
         <button class="btn primary" id="chat-send">${esc(L('send'))}</button>
       </div>
       ${onlineMode
-        ? `<p class="field-note" id="voice-status" role="status">${esc(voiceStatusText())}</p>`
+        ? `<p class="field-note" id="voice-status" role="status">${esc(voiceStatusText())}</p>
+           ${oppId ? `<div class="action-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+             <button class="btn small" id="btn-mute-opp">${esc(oppMuted ? L('unmutePlayer') : L('mutePlayer'))}</button>
+             <button class="btn small danger" id="btn-report-opp">${esc(L('reportPlayer'))}</button>
+           </div>` : ''}`
         : `<button class="btn small" id="btn-mic">${esc(micStream ? L('micStop') : L('micTest'))}</button>
            <div class="mic-meter" ${micStream ? '' : 'hidden'}><i id="mic-level"></i></div>`}
     </div>`;
@@ -3279,6 +3314,30 @@ function renderChatTab(body: HTMLElement): void {
     });
   });
   body.querySelector('#btn-mic')?.addEventListener('click', () => void toggleMic());
+  body.querySelector('#btn-mute-opp')?.addEventListener('click', () => {
+    if (!oppId) return;
+    if (mutedPlayers.has(oppId)) {
+      mutedPlayers.delete(oppId);
+      toast(L('playerUnmuted'));
+    } else {
+      mutedPlayers.add(oppId);
+      toast(L('playerMuted'));
+    }
+    saveMutedPlayers();
+    renderChatTab(body);
+  });
+  body.querySelector('#btn-report-opp')?.addEventListener('click', () => {
+    if (!oppId || !online) return;
+    const recent = [...onlineChat].reverse().find((m) => m.senderId === oppId)?.text ?? '';
+    void submitReport({
+      reportedId: oppId,
+      tableCode: online.code,
+      category: 'abuse',
+      detail: recent ? recent.slice(0, 400) : 'Reported from table chat',
+    })
+      .then(() => toast(L('reportSent')))
+      .catch(() => toast(L('reportFailed')));
+  });
 }
 
 async function toggleMic(): Promise<void> {
@@ -3346,6 +3405,7 @@ function renderProfileTab(body: HTMLElement): void {
       <svg width="20" height="20" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/></svg>
       ${esc(L('googleSignIn'))}
     </button>
+    ${storedToken() ? `<button class="btn small danger" id="btn-logout-online" style="margin-top:8px">${esc(L('signOutOnline'))}</button>` : ''}
     <div class="field"><label for="name-input">${esc(L('yourName'))}</label>
       <div class="chat-row">
         <input type="text" id="name-input" dir="auto" maxlength="40" value="${esc(p.name)}" placeholder="${esc(L('guest'))}">
@@ -3374,7 +3434,7 @@ function renderProfileTab(body: HTMLElement): void {
       </div>
     </div>
     <div>
-      <h3>${esc(L('history'))}</h3>
+      <h3>${esc(L('history'))} <span class="rating-tag">(${esc(L('localBadge'))})</span></h3>
       ${p.history.length === 0
         ? `<div class="note">${esc(L('historyEmpty'))}</div>`
         : p.history.slice(0, 20).map((h) => `
@@ -3386,9 +3446,48 @@ function renderProfileTab(body: HTMLElement): void {
             <span>${esc(L('eloLabel'))} ${fmtNum(h.ratingBefore)} ← ${fmtNum(h.ratingAfter)}</span>
             <span class="when">${esc(new Date(h.date).toLocaleDateString(settings.lang === 'ar' ? 'ar' : 'en'))}</span>
           </div>`).join('')}
-    </div>`;
+    </div>
+    ${storedToken() ? `<div id="server-games-box"><h3>${esc(L('serverGamesTitle'))} <span class="rating-tag">(${esc(L('serverBadge'))})</span></h3><div id="server-games-list" class="note">…</div></div>` : ''}`;
 
   body.querySelector('#btn-google')?.addEventListener('click', () => toast(L('googleComing')));
+  body.querySelector('#btn-logout-online')?.addEventListener('click', () => {
+    void logout().then(() => {
+      toast(L('signedOutOnline'));
+      renderTab();
+    });
+  });
+  const serverList = body.querySelector<HTMLElement>('#server-games-list');
+  if (serverList && storedToken()) {
+    void listServerGames(15, 0)
+      .then((games: ServerGameRecord[]) => {
+        if (!serverList.isConnected) return;
+        if (games.length === 0) {
+          serverList.textContent = L('historyEmpty');
+          return;
+        }
+        serverList.className = '';
+        serverList.innerHTML = games.map((g) => `
+          <div class="history-row">
+            <span dir="ltr">${esc(g.result)}</span>
+            <span>${esc(g.reason)}</span>
+            <span dir="ltr">${g.initialMs ? `${Math.round(g.initialMs / 60000)}+${Math.round(g.incrementMs / 1000)}` : '∞'}</span>
+            <span>${g.plyCount}</span>
+            <button class="btn small" data-copy-pgn="${esc(g.id)}">${esc(L('copyPgn'))}</button>
+          </div>`).join('');
+        serverList.querySelectorAll<HTMLButtonElement>('[data-copy-pgn]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const game = games.find((x) => x.id === btn.dataset.copyPgn);
+            if (!game?.pgn) return;
+            void navigator.clipboard?.writeText(game.pgn)
+              .then(() => toast(L('pgnCopied')))
+              .catch(() => toast(game.pgn.slice(0, 120)));
+          });
+        });
+      })
+      .catch(() => {
+        if (serverList.isConnected) serverList.textContent = L('historyEmpty');
+      });
+  }
   body.querySelector('#btn-save-name')?.addEventListener('click', () => {
     const input = body.querySelector<HTMLInputElement>('#name-input');
     void store.updateName(input?.value ?? '').then((updated) => {

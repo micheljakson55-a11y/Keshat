@@ -648,7 +648,13 @@ describe('worker websocket forwarding', () => {
     const ws = (path: string) =>
       world.api('GET', path, { headers: { Upgrade: 'websocket' }, env });
 
-    const seated = await ws(`/api/tables/${pub.json.code}/ws?token=${host.token}&seat=white&v=1`);
+    const ticketRes = await world.api('POST', `/api/tables/${pub.json.code}/ws-ticket`, {
+      token: host.token,
+      body: { seat: 'white' },
+      env,
+    });
+    expect(ticketRes.status).toBe(201);
+    const seated = await ws(`/api/tables/${pub.json.code}/ws?ticket=${ticketRes.json.ticket}&seat=white&v=1`);
     expect(seated.status).toBe(200);
     const headers = forwarded.at(-1)!.headers;
     expect(headers.get('X-Keshat-User-Id')).toBe(host.user.id);
@@ -658,7 +664,8 @@ describe('worker websocket forwarding', () => {
     expect(JSON.parse(decodeURIComponent(headers.get('X-Keshat-Table-Meta')!)).code).toBe(pub.json.code);
 
     expect((await ws(`/api/tables/${pub.json.code}/ws?seat=white&v=1`)).status).toBe(401);
-    expect((await ws(`/api/tables/${pub.json.code}/ws?token=bad&seat=spectator&v=1`)).status).toBe(401);
+    expect((await ws(`/api/tables/${pub.json.code}/ws?token=${host.token}&seat=white&v=1`)).status).toBe(400);
+    expect((await ws(`/api/tables/${pub.json.code}/ws?ticket=bad&seat=spectator&v=1`)).status).toBe(401);
     expect((await ws(`/api/tables/${priv.json.code}/ws?seat=spectator&v=1`)).status).toBe(403);
     expect((await ws(`/api/tables/${pub.json.code}/ws?seat=spectator&v=2`)).status).toBe(400);
     const anonSpec = await ws(`/api/tables/${pub.json.code}/ws?seat=spectator&v=1`);

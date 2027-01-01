@@ -85,6 +85,8 @@ export const CHAT_HISTORY_SIZE = 50;
 export const ABANDON_AFTER_MS = 60_000;
 export const REMATCH_WINDOW_MS = 60_000;
 export const WAITING_IDLE_MS = 30 * 60_000;
+export const MAX_TABLE_CONNS = 100;
+export const MAX_ANON_SPECTATORS = 60;
 /** Internal sentinel clock for untimed casual games (see header). */
 export const UNTIMED_SENTINEL_MS = 24 * 60 * 60_000;
 
@@ -217,6 +219,7 @@ export class TableRoom {
   private pendingPersist: PendingPersist | null = null;
   private persistedGameIds = new Set<string>();
   private lastActivityAt: number;
+  private lastSyncedMeta: string;
 
   constructor(opts: TableRoomOptions) {
     this.meta = { ...opts.meta };
@@ -233,6 +236,7 @@ export class TableRoom {
       disconnectedAt: null,
     });
     this.seats = { white: seat(opts.meta.white), black: seat(opts.meta.black) };
+    this.lastSyncedMeta = this.persistentMetaKey();
   }
 
   get state(): TableState {
@@ -442,19 +446,31 @@ export class TableRoom {
     });
   }
 
+  private persistentMetaKey(): string {
+    return JSON.stringify([
+      this.meta.state,
+      this.seats.white.identity?.id ?? null,
+      this.seats.black.identity?.id ?? null,
+      this.meta.closedAt ?? null,
+    ]);
+  }
+
   private async syncMeta(): Promise<void> {
     if (!this.store) return;
+    const nextKey = this.persistentMetaKey();
+    // Skip D1 writes for chat, voice signals, moves, and transient spectator churn.
+    if (nextKey === this.lastSyncedMeta) return;
     try {
       await this.store.updateTableMeta(this.code, {
         state: this.meta.state,
         whiteId: this.seats.white.identity?.id ?? null,
         blackId: this.seats.black.identity?.id ?? null,
-        spectators: this.spectatorCount,
         closedAt: this.meta.closedAt,
       });
+      this.lastSyncedMeta = nextKey;
     } catch {
       // Lobby meta sync is best-effort: the room/DO is the authority, a
-      // stale lobby row self-corrects on the next mutation.
+      // stale lobby row self-corrects on the next persistent metadata change.
     }
   }
 
@@ -512,6 +528,31 @@ export class TableRoom {
     await this.checkTakebackExpiry(now);
 
     const previous = this.byIdentity.get(identity.id);
+    if (!previous) {
+      const isSeatedPlayer = this.seatOfIdentity(identity.id) !== null;
+      if (!isSeatedPlayer && this.conns.size >= MAX_TABLE_CONNS) {
+        const temp: ConnState = {
+          conn, identity, seat: 'spectator', badFrames: 0,
+          chatTimes: [], moveTimes: [], voiceTimes: [],
+        };
+        this.sendError(temp, 'table_full', 'This table has reached its connection limit.');
+        conn.close(4003, 'table_connection_limit');
+        return;
+      }
+      if (!identity.authenticated) {
+        let anonCount = 0;
+        for (const c of this.conns.values()) if (!c.identity.authenticated) anonCount += 1;
+        if (anonCount >= MAX_ANON_SPECTATORS) {
+          const temp: ConnState = {
+            conn, identity, seat: 'spectator', badFrames: 0,
+            chatTimes: [], moveTimes: [], voiceTimes: [],
+          };
+          this.sendError(temp, 'rate_limited', 'Anonymous spectator limit reached for this table.');
+          conn.close(4003, 'spectator_limit');
+          return;
+        }
+      }
+    }
     if (previous && previous.conn !== conn) {
       this.conns.delete(previous.conn);
       this.byIdentity.delete(identity.id);
@@ -1792,6 +1833,7 @@ export class TableRoom {
     room.pendingPersist = data.pendingPersist;
     room.persistedGameIds = new Set(data.persistedGameIds);
     room.lastActivityAt = data.lastActivityAt;
+    room.lastSyncedMeta = room.persistentMetaKey();
     return room;
   }
 }

@@ -13,7 +13,7 @@
  * land on the next online load and the freshly referenced assets are
  * precached in the background for offline use.
  */
-const VERSION = 'keshat-v9';
+const VERSION = 'keshat-v10';
 const SHELL = [
   '/',
   '/index.html',
@@ -23,6 +23,10 @@ const SHELL = [
   '/icons/icon-512.png',
   '/icons/icon-maskable-512.png',
 ];
+
+function isApiPath(pathname) {
+  return pathname === '/api' || pathname.startsWith('/api/');
+}
 
 /** Same-origin asset URLs referenced by an HTML document (script/link/img). */
 function assetUrlsFromHtml(html) {
@@ -40,6 +44,7 @@ function assetUrlsFromHtml(html) {
     }
     if (url.origin !== self.location.origin) continue;
     if (url.pathname === '/sw.js') continue; // never cache the worker itself
+    if (isApiPath(url.pathname)) continue; // never cache dynamic API routes
     urls.add(url.pathname + url.search);
   }
   return urls;
@@ -128,6 +133,24 @@ self.addEventListener('activate', (event) => {
             .map((key) => caches.delete(key)),
         ),
       )
+      .then(async () => {
+        // Defense in depth: remove any previously cached /api/ entries in the current cache.
+        const cache = await caches.open(VERSION);
+        if (typeof cache.keys === 'function' && typeof cache.delete === 'function') {
+          const entries = await cache.keys();
+          await Promise.all(
+            entries
+              .filter((req) => {
+                try {
+                  return isApiPath(new URL(req.url || req, self.location.origin).pathname);
+                } catch {
+                  return false;
+                }
+              })
+              .map((req) => cache.delete(req)),
+          );
+        }
+      })
       .then(() => self.clients.claim()),
   );
 });
@@ -142,6 +165,8 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  // Never intercept or cache dynamic API requests (auth, profile, tables, tickets, games).
+  if (isApiPath(url.pathname)) return;
 
   // Page navigations: network first so updates land, cached shell offline.
   if (request.mode === 'navigate') {
@@ -195,7 +220,9 @@ self.addEventListener('fetch', (event) => {
       if (cached) return cached;
       try {
         const res = await fetch(request);
-        if (res.ok) event.waitUntil(cache.put(request, res.clone()));
+        if (res.ok && !isApiPath(url.pathname)) {
+          event.waitUntil(cache.put(request, res.clone()));
+        }
         return res;
       } catch {
         return new Response('', { status: 504, statusText: 'Offline and not cached' });
