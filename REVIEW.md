@@ -99,6 +99,16 @@ Note: PNG PWA icons (`public/icons/icon-*.png`) are binary assets; if your
 copy of the repo lacks them, regenerate from `public/icons/icon.svg` at
 192×192, 512×512, and a maskable 512×512.
 
+## Merged from external review (2027-01-01, AI Studio commit 902dce4)
+
+Adopted/adapted: single-use WS tickets, security headers, bounded streaming
+body parsing, logout/revoke-all, moderation reports + mute-opponent UI,
+server game history API/UI, draw re-offer cooldown, connection caps,
+reduced D1 meta writes, DO persist-failure recovery, SW never caches /api,
+CI workflow, .env.example. Rejected: Express/ws `server.ts` production path
++ bun.lock + port-3000 vite config (conflicts with free Cloudflare
+Worker/DO deploy; npm stays).
+
 ## Known limitations (please verify / challenge these)
 
 - Online backend undeployed; two-real-device voice, carrier-NAT behaviour
@@ -107,8 +117,7 @@ copy of the repo lacks them, regenerate from `public/icons/icon.svg` at
 - Guest identity lives in browser storage; clearing it loses the guest
   account until Google sign-in claims it. Guest + existing Google
   histories are not merged.
-- Per-IP rate limits are per-isolate best-effort. Draw re-offer cooldown
-  is not enforced. Spectator voice is not implemented (chat only).
+- Per-IP rate limits are per-isolate best-effort. Spectator voice is not implemented (chat only).
 - `src/client/main.ts` is large and framework-free; state management is
   hand-rolled. The hint/eval is a small built-in estimator, honestly
   labelled — no Stockfish yet.

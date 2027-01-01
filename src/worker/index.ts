@@ -571,12 +571,16 @@ export function createWorker(opts: WorkerOptions = {}) {
           }
           detail = cleaned || null;
         }
+        // FK guard: unknown reported/game ids become null instead of failing
+        // the insert on D1 foreign keys (report itself is still recorded).
+        const safeReportedId = reportedId && (await store.getUserById(reportedId)) ? reportedId : null;
+        const safeGameId = gameId && (await store.getGame(gameId)) ? gameId : null;
         const id = crypto.randomUUID();
         await store.createReport({
           id,
           reporterId: user.id,
-          reportedId,
-          gameId,
+          reportedId: safeReportedId,
+          gameId: safeGameId,
           tableCode,
           category: category as 'cheating' | 'abuse' | 'spam' | 'other',
           detail,

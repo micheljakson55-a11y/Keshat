@@ -936,6 +936,11 @@ export function deserializeGame(
     !Number.isInteger(s.gameNumber) ||
     s.gameNumber < 1 ||
     !(s.drawOfferBy === null || isColor(s.drawOfferBy)) ||
+    !isRecord(s.drawLastDeclinedAtPly) ||
+    !(s.drawLastDeclinedAtPly.white === null ||
+      (Number.isInteger(s.drawLastDeclinedAtPly.white) && s.drawLastDeclinedAtPly.white >= 0)) ||
+    !(s.drawLastDeclinedAtPly.black === null ||
+      (Number.isInteger(s.drawLastDeclinedAtPly.black) && s.drawLastDeclinedAtPly.black >= 0)) ||
     !(s.rematchOfferBy === null || isColor(s.rematchOfferBy)) ||
     !(s.takebackOfferBy === null || isColor(s.takebackOfferBy)) ||
     !(s.takebackOfferedAtMs === null || isFiniteNumber(s.takebackOfferedAtMs)) ||

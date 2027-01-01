@@ -7,7 +7,7 @@ spec, learned in implementation: voice is **1v1 WebRTC P2P** with
 `voice_signal` relay through the DO (no LiveKit token in v1 — see §5);
 ready state broadcasts as `presence`; rated games require ≥2 plies;
 snapshot also carries `clocks` and recent `chat`; draw re-offer cooldown
-not yet enforced.
+(10 plies after a decline) is enforced in the shared core.
 
 One WebSocket connection = one seat (player or spectator) at one table.
 The table is a single Durable Object; it is the **only authority** on moves,
@@ -18,6 +18,16 @@ clocks, and game state. Clients render; they never decide.
 ```
 wss://<host>/api/tables/<tableId>/ws
 ```
+
+Seated/authenticated clients first `POST /api/tables/<code>/ws-ticket`
+(Bearer session token, body `{seat}`) and connect with the returned
+single-use, 30-second ticket: `?ticket=<ticket>&seat=<seat>&v=1`. Only the
+ticket's SHA-256 hash is stored (`ws_tickets`); consumption is atomic and
+bound to table+seat. Long-lived session tokens in the WS URL (`?token=`)
+are rejected (`use_ws_ticket`). Cross-origin upgrades are rejected.
+Also: `POST /api/logout`, `POST /api/sessions/revoke-all`,
+`POST /api/reports` (moderation, rate-limited), `GET /api/games` +
+`GET /api/games/<id>` (participants only).
 
 Auth is presented at connect time, in order of preference:
 

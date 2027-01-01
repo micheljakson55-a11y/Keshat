@@ -492,7 +492,7 @@ describe('D1 write reduction, DO persist recovery, and draw cooldown', () => {
     const require = createRequire(import.meta.url);
     const { DatabaseSync } = require('node:sqlite');
     const fs = require('node:fs');
-    const schema = fs.readFileSync(`${process.cwd()}/db/schema.sql`, 'utf8') as string;
+    const schema = fs.readFileSync(new URL('../db/schema.sql', import.meta.url), 'utf8') as string;
     const db = new DatabaseSync(':memory:');
     db.exec(schema);
     const adapter = {

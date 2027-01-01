@@ -1,6 +1,6 @@
 import { defineConfig } from 'vite';
 export default defineConfig({
   build: { target: 'es2022', sourcemap: false, assetsInlineLimit: 4096 },
-  server: { host: '0.0.0.0', port: 3000, allowedHosts: true },
-  preview: { host: '0.0.0.0', port: 3000 }
+  server: { host: true, port: 5173 },
+  preview: { host: true, port: 4173 }
 });
