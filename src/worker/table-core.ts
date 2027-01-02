@@ -127,6 +127,8 @@ interface ConnState {
 }
 
 export interface ChatMessage {
+  msgId?: string;
+  clientMsgId?: string;
   from: { id: string; name: string; country: string | null };
   seat: SeatRequest;
   text: string;
@@ -1279,6 +1281,14 @@ export class TableRoom {
           this.sendSnapshot(connState, now);
           return;
         }
+        const held = this.seatOfIdentity(connState.identity.id);
+        if (held && data['explicitLeave'] !== true) {
+          // Never silently downgrade a reserved seat holder to spectator on reconnect/auto-join.
+          connState.seat = held;
+          this.seats[held].disconnectedAt = null;
+          this.resync(connState, data['lastSeenSeq'], now);
+          return;
+        }
         if (connState.seat !== 'spectator') {
           this.seats[connState.seat] = {
             identity: null, ready: false, rematch: false, disconnectedAt: null,
@@ -1701,7 +1711,13 @@ export class TableRoom {
       this.sendError(connState, 'empty_chat', 'Chat text must be a non-empty string.', id);
       return;
     }
+    const clientMsgId =
+      id ?? (typeof data['clientMsgId'] === 'string' && data['clientMsgId'].length <= 64
+        ? data['clientMsgId']
+        : undefined);
     const message: ChatMessage = {
+      msgId: `m-${now.toString(36)}-${this.seq + 1}-${this.chat.length}`,
+      ...(clientMsgId ? { clientMsgId } : {}),
       from: {
         id: connState.identity.id,
         name: connState.identity.name,

@@ -326,7 +326,10 @@ export function createWorker(opts: WorkerOptions = {}) {
     return token;
   }
 
-  function tableShape(detail: TableDetailRecord): Record<string, unknown> {
+  function tableShape(detail: TableDetailRecord, callerId?: string | null): Record<string, unknown> {
+    const yourSeat = callerId
+      ? (detail.whiteId === callerId ? 'white' : detail.blackId === callerId ? 'black' : null)
+      : null;
     return {
       code: detail.code,
       state: detail.state,
@@ -347,6 +350,7 @@ export function createWorker(opts: WorkerOptions = {}) {
           }
         : null,
       seats: { white: detail.whiteId !== null, black: detail.blackId !== null },
+      ...(callerId ? { yourSeat } : {}),
       spectators: detail.spectators,
       createdAt: detail.createdAt,
     };
@@ -735,14 +739,14 @@ export function createWorker(opts: WorkerOptions = {}) {
         return json(
           request,
           env,
-          { code: meta.code, table: { ...tableShape(detail!), seat } },
+          { code: meta.code, table: { ...tableShape(detail!, user.id), seat } },
           201,
         );
       }
 
       if (pathname === '/api/tables' && method === 'GET') {
         const tables = await store.listPublicTables(100);
-        return json(request, env, { tables: tables.map(tableShape) });
+        return json(request, env, { tables: tables.map((t) => tableShape(t)) });
       }
 
       /* ---------------- quickmatch ---------------- */
@@ -782,7 +786,7 @@ export function createWorker(opts: WorkerOptions = {}) {
               code: candidate.code,
               matched: true,
               seat,
-              table: tableShape(detail!),
+              table: tableShape(detail!, user.id),
             });
           }
           // Lost the claim race; try the next oldest candidate.
@@ -801,7 +805,7 @@ export function createWorker(opts: WorkerOptions = {}) {
           code: meta.code,
           matched: false,
           seat,
-          table: tableShape(detail!),
+          table: tableShape(detail!, user.id),
         });
       }
 
@@ -814,7 +818,8 @@ export function createWorker(opts: WorkerOptions = {}) {
         if (!sub && method === 'GET') {
           const detail = await store.getTableDetail(code);
           if (!detail) return error(request, env, 404, 'table_not_found');
-          return json(request, env, { table: tableShape(detail) });
+          const caller = await authUser(store, request, now);
+          return json(request, env, { table: tableShape(detail, caller?.id ?? null) });
         }
 
         if (sub === '/ws-ticket' && method === 'POST') {

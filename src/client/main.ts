@@ -7,30 +7,26 @@ import { pieceSvg, PIECE_SETS, isPieceSetId, type PieceSetId } from './pieces';
 import { openingFor } from './openings';
 import {
   LocalProfileStore, categoryFor,
-  type Profile, type ProfileStore, type GameResult, type ExperienceLevel,
+  type Profile, type ProfileStore, type GameResult,
 } from './profile';
-import { EXPERIENCE_INITIAL_RATING } from '../shared/rating';
 import { playSound, setSoundEnabled, setSoundVolume, unlockAudio } from './sound';
 import { qrCodeSvg } from './qr';
-import { flagHtml, hydrateFlags } from './countries';
+import { flagHtml, hydrateFlags, pickerCountries, isCountryCode } from './countries';
 import {
   TableConnection, ensureGuest, listTables, createTable, getTable, quickMatch,
   inviteUrl, inviteShareText, whatsappShareUrl, syncProfileIfGuest, storedUser,
   storedToken, logout, submitReport, listServerGames,
   hasCompletedOnboarding, markOnboardingComplete, fetchAuthConfig, signInWithGoogle,
-  saveStoredUser, storedExperience, saveExperience,
+  saveStoredUser,
   OnlineError,
   type Seat, type SeatColor, type TableSummary, type TableInfo, type OnlineGame,
   type OnlineChatEntry, type OnlinePlayer, type ConnectionStatus, type ServerGameRecord,
   type AuthConfig,
 } from './online';
 import { VoiceCall, type VoiceSignal, type VoiceState, type VoiceFailure } from './voice';
-import { recommendTables, validateCreateTable, type TableStatus } from './tables-logic';
 import {
-  createNavigation, shouldConfirmLeaveGame,
-  type NavEntry, type NavigationStack,
-} from './navigation';
-import { createInstallManager, type InstallManager } from './install';
+  renderTimeControlPicker, bindTimeControlPicker, isUntimedPresetIndex,
+} from './time-control';
 
 /* NOTE: uses chess.js directly for rendering/move generation. Online,
    the server (src/shared core in the table Durable Object) is the only
@@ -57,6 +53,10 @@ const TC_PRESETS: TcPreset[] = [
 ];
 
 const PIECE_VALUES: Record<PieceSymbol, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+const AVATARS = ['♞', '♜', '♝', '♛', '♚', '♟'];
+const AVATAR_PIECE: Record<string, PieceSymbol> = {
+  '♞': 'n', '♜': 'r', '♝': 'b', '♛': 'q', '♚': 'k', '♟': 'p',
+};
 
 interface Settings {
   /** settings schema version; v2 = Andalus default board migration */
@@ -135,7 +135,7 @@ function loadSettings(): Settings {
 function applyTheme(theme: ThemeMode): void {
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', theme === 'light' ? '#f5f2eb' : BRAND.themeColor);
+  if (meta) meta.setAttribute('content', theme === 'light' ? '#f5f2eb' : '#12110f');
 }
 function saveSettings(): void {
   try {
@@ -201,7 +201,7 @@ let activeTab: Tab = (() => {
     if (qa === 'home') return 'home';
     if (qa) return 'game';
     const tab = q.get('tab');
-    return tab === 'play' || tab === 'learn' || tab === 'tables' || tab === 'settings' || tab === 'game' || tab === 'chat'
+    return tab === 'play' || tab === 'tables' || tab === 'settings' || tab === 'game' || tab === 'chat'
       ? tab : 'home'; // opening the link lands on a respectable home page
   } catch { return 'home'; }
 })();
@@ -211,7 +211,18 @@ let menuOpen = (() => {
 })();
 let stripExpanded = false;
 
-interface ChatMsg { from: 'me' | 'them'; name: string; text: string; country?: string; pending?: boolean; senderId?: string }
+interface ChatMsg {
+  from: 'me' | 'them';
+  name: string;
+  text: string;
+  country?: string;
+  pending?: boolean;
+  failed?: boolean;
+  errorNote?: string;
+  clientMsgId?: string;
+  msgId?: string;
+  senderId?: string;
+}
 
 const MUTED_KEY = 'keshat-muted-players-v1';
 const mutedPlayers = new Set<string>(
@@ -231,9 +242,35 @@ function opponentOnlineId(): string | null {
   const seat = mySeatColor();
   if (!seat) return null;
   const oppSeat: SeatColor = seat === 'w' ? 'black' : 'white';
-  return online.table?.seats[oppSeat]?.id ?? null;
+  const entry = online.table?.seats[oppSeat];
+  return entry && typeof entry === 'object' ? entry.id : null;
 }
 const chatMsgs: ChatMsg[] = [];
+const seenChatMsgIds = new Set<string>();
+const chatBubbles: Record<Color, { text: string; timer: number | null }> = {
+  w: { text: '', timer: null },
+  b: { text: '', timer: null },
+};
+function showChatBubble(color: Color, text: string): void {
+  const clean = text.trim();
+  if (!clean) return;
+  const slot = chatBubbles[color];
+  if (slot.timer !== null) window.clearTimeout(slot.timer);
+  slot.text = clean.length > 90 ? `${clean.slice(0, 88)}…` : clean;
+  renderBars();
+  slot.timer = window.setTimeout(() => {
+    slot.text = '';
+    slot.timer = null;
+    renderBars();
+  }, 8000);
+}
+function clearChatBubbles(): void {
+  for (const c of ['w', 'b'] as const) {
+    if (chatBubbles[c].timer !== null) window.clearTimeout(chatBubbles[c].timer!);
+    chatBubbles[c].timer = null;
+    chatBubbles[c].text = '';
+  }
+}
 
 /* ---------------- online (Phase 2) state ----------------
    Choice notes:
@@ -270,10 +307,13 @@ interface OnlineState {
   voiceFailure: VoiceFailure;
   voiceMuted: boolean;
   remoteMuted: boolean;
+  opponentAudioMuted: boolean;
   opponentVoiceWaiting: boolean;
   pendingVoiceSignals: VoiceSignal[];
   speakingSelf: boolean;
   speakingRemote: boolean;
+  selfLevel: number;
+  remoteLevel: number;
 }
 let online: OnlineState | null = null;
 const onlineChat: ChatMsg[] = [];
@@ -311,70 +351,6 @@ function fmtNum(n: number): string {
   return settings.lang === 'ar'
     ? String(n).replace(/\d/g, (d) => '٠١٢٣٤٥٦٧٨٩'[Number(d)])
     : String(n);
-}
-/* ---- unified rating / automatic flag / default avatar ---- */
-/** The one displayed rating: online overall when known, else local overall. */
-function myOverallRating(): number {
-  const ou = storedUser();
-  if (ou) {
-    if (typeof ou.rating === 'number') return ou.rating;
-    if (typeof ou.ratings?.overall === 'number') return ou.ratings.overall;
-  }
-  return profile?.overall.rating ?? 1500;
-}
-/** Automatic flag from the server only — local profile country is not trusted. */
-function myCountry(): string {
-  return storedUser()?.country ?? '';
-}
-function currentExperience(): ExperienceLevel | null {
-  return profile?.experience ?? storedExperience();
-}
-/**
- * Everyone gets the default Keshat avatar; a Google photo (avatarUrl)
- * replaces it when present. No avatar picker anymore.
- */
-function defaultAvatarHtml(avatarUrl?: string | null): string {
-  const src = avatarUrl && /^https:\/\//.test(avatarUrl) ? avatarUrl : '/icons/logo-identity.png';
-  return `<span class="default-avatar" aria-hidden="true"><img src="${esc(src)}" alt="" referrerpolicy="no-referrer" /></span>`;
-}
-function myAvatarHtml(): string {
-  return defaultAvatarHtml(storedUser()?.avatarUrl);
-}
-const EXPERIENCE_OPTIONS: { value: ExperienceLevel; titleKey: 'expBeginner' | 'expIntermediate' | 'expAdvanced'; descKey: 'expBeginnerDesc' | 'expIntermediateDesc' | 'expAdvancedDesc' }[] = [
-  { value: 'beginner', titleKey: 'expBeginner', descKey: 'expBeginnerDesc' },
-  { value: 'intermediate', titleKey: 'expIntermediate', descKey: 'expIntermediateDesc' },
-  { value: 'advanced', titleKey: 'expAdvanced', descKey: 'expAdvancedDesc' },
-];
-function expOptionsHtml(selected: ExperienceLevel): string {
-  return `<div class="field"><label>${esc(L('expTitle'))}</label>
-    <div class="exp-options" role="group" aria-label="${esc(L('expTitle'))}">
-      ${EXPERIENCE_OPTIONS.map((o) => `
-      <button type="button" class="exp-option ${o.value === selected ? 'active' : ''}"
-              data-exp="${o.value}" aria-pressed="${o.value === selected}">
-        <span class="exp-title">${esc(L(o.titleKey))}</span>
-        <span class="exp-desc">${esc(L(o.descKey))}</span>
-        <span class="exp-desc">${esc(L('expStartingRating'))} ${fmtNum(EXPERIENCE_INITIAL_RATING[o.value])}</span>
-      </button>`).join('')}
-    </div>
-    <p class="field-note">${esc(L('expNote'))}</p>
-  </div>`;
-}
-function wireExpOptions(root: HTMLElement, onPick: (exp: ExperienceLevel) => void): void {
-  root.querySelectorAll<HTMLButtonElement>('[data-exp]').forEach((b) => {
-    b.addEventListener('click', () => {
-      const exp = b.dataset.exp as ExperienceLevel;
-      root.querySelectorAll<HTMLButtonElement>('[data-exp]').forEach((x) => {
-        const active = x.dataset.exp === exp;
-        x.classList.toggle('active', active);
-        x.setAttribute('aria-pressed', String(active));
-      });
-      onPick(exp);
-    });
-  });
-}
-async function saveChosenExperience(exp: ExperienceLevel): Promise<void> {
-  saveExperience(exp);
-  profile = await store.updateExperience(exp);
 }
 function botDisplayName(): string {
   const lvl = gameLevel === 'easy' ? L('easy') : gameLevel === 'medium' ? L('medium') : L('hard');
@@ -455,9 +431,9 @@ const ICONS: Record<string, string> = {
   home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5M6.5 9.5V20h11V9.5"/></svg>',
   play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>',
   takeback: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 6 4.5 10l4 4"/><path d="M4.5 10H14a5.5 5.5 0 0 1 0 11h-3"/></svg>',
-  learn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 18V5.5M20 18H6.5A2.5 2.5 0 0 0 4 20.5"/></svg>',
-  download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7.5 11 12 15.5 16.5 11M5 20h14"/></svg>',
   globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg>',
+  learn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c0 1.8 2.7 3.2 6 3.2s6-1.4 6-3.2v-5"/></svg>',
+  speakerOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10v4h3.5L12 18V6l-4.5 4H4z"/><path d="M16 9l5 6M21 9l-5 6"/></svg>',
 };
 
 function buildApp(): void {
@@ -473,11 +449,10 @@ function buildApp(): void {
   <div class="wrap">
     <header class="top">
       <div class="brand">
-        <div class="mark" aria-hidden="true"><img src="/icons/logo-identity.png" alt="" width="25" height="40" /></div>
+        <div class="mark" aria-hidden="true">${svgPiece('w', 'n')}</div>
         <h1>${esc(L('appName'))}</h1>
       </div>
       <div class="top-actions">
-        <button id="install-btn" class="install-btn" hidden>${ICONS.download}<span>${esc(L('installApp'))}</span></button>
         <button class="icon-btn" id="btn-invite-top" aria-label="${esc(L('invite'))}" title="${esc(L('invite'))}">${ICONS.invite}</button>
       </div>
     </header>
@@ -572,8 +547,6 @@ function buildApp(): void {
     setZen(false);
   });
   $('#btn-invite-top').addEventListener('click', () => void invite());
-  document.querySelector('#install-btn')?.addEventListener('click', () => void onInstallButton());
-  renderInstallButton();
   $('#btn-voice').addEventListener('click', () => onVoiceButton());
   $('#btn-chat').addEventListener('click', () => goTab('chat'));
   $('#btn-resign').addEventListener('click', () => void requestResign());
@@ -1083,7 +1056,8 @@ function showResultDialog(): void {
   const delta = ratingDelta ? ratingDelta.after - ratingDelta.before : null;
   const ratingHtml = gameMode === 'bot' || (gameMode === 'online' && ratingDelta) ? `
     <div class="result-rating" id="result-rating">
-      <span class="rr-num" id="rr-num">${fmtNum(ratingDelta?.after ?? myOverallRating())}</span>
+      <span class="rr-num" id="rr-num">${fmtNum(ratingDelta?.after
+        ?? profile?.ratings[categoryFor(gameTc.minutes)].rating ?? 1500)}</span>
       <span class="rr-delta ${delta === null ? '' : delta > 0 ? 'up' : delta < 0 ? 'down' : ''}" id="rr-delta" dir="ltr">${
         delta === null ? '' : `${delta > 0 ? '+' : delta < 0 ? '−' : ''}${fmtNum(Math.abs(delta))}`}</span>
       <div class="rr-label">${esc(L('eloLabel'))}</div>
@@ -1352,25 +1326,31 @@ function capturedBy(color: Color): { pieces: PieceSymbol[]; enemy: Color; materi
   return { pieces, enemy, material };
 }
 
+function avatarHtml(av: string, color: Color): string {
+  const piece = AVATAR_PIECE[av];
+  return piece ? svgPiece(color, piece) : esc(av);
+}
+
 interface PlayerBarInfo {
   name: string; avatarHtml: string; rating: number | null; country: string;
   connected: boolean | null; speaking: boolean;
 }
 function playerInfo(color: Color): PlayerBarInfo {
   if (gameMode === 'online' && online) {
-    const seat = online.table?.seats[colorToSeat(color)] ?? null;
+    const rawSeat = online.table?.seats[colorToSeat(color)] ?? null;
+    const seat = rawSeat && typeof rawSeat === 'object' ? rawSeat : null;
     const mine = mySeatColor() === color;
     const speaking = mine ? online.speakingSelf
       : mySeatColor() !== null && online.speakingRemote;
     if (!seat) {
       return {
-        name: L('waiting'), avatarHtml: defaultAvatarHtml(),
+        name: L('waiting'), avatarHtml: svgPiece(color, 'k'),
         rating: null, country: '', connected: null, speaking: false,
       };
     }
     return {
       name: seat.name,
-      avatarHtml: mine ? myAvatarHtml() : defaultAvatarHtml(seat.avatarUrl),
+      avatarHtml: mine ? avatarHtml(profile?.avatar ?? '♞', color) : svgPiece(color, 'n'),
       rating: typeof seat.rating === 'number' ? seat.rating : null,
       country: seat.country ?? '',
       connected: seat.connected !== false,
@@ -1380,7 +1360,7 @@ function playerInfo(color: Color): PlayerBarInfo {
   if (gameMode === 'local') {
     return {
       name: color === 'w' ? L('playerWhite') : L('playerBlack'),
-      avatarHtml: defaultAvatarHtml(),
+      avatarHtml: svgPiece(color, 'k'),
       rating: null,
       country: '',
       connected: null, speaking: false,
@@ -1389,14 +1369,14 @@ function playerInfo(color: Color): PlayerBarInfo {
   if (color === humanColor) {
     return {
       name: displayName(),
-      avatarHtml: myAvatarHtml(),
-      rating: myOverallRating(),
-      country: myCountry(),
+      avatarHtml: avatarHtml(profile?.avatar ?? '♞', color),
+      rating: profile ? profile.ratings[categoryFor(gameTc.minutes)].rating : null,
+      country: profile?.country ?? '',
       connected: null, speaking: false,
     };
   }
   return {
-    name: L('botName'), avatarHtml: defaultAvatarHtml(),
+    name: L('botName'), avatarHtml: svgPiece(color, 'n'),
     rating: BOT_RATINGS[gameLevel], country: '', connected: null, speaking: false,
   };
 }
@@ -1410,17 +1390,38 @@ function renderBars(): void {
     const mat = cap.material > 0 ? `<span class="mat" dir="ltr">+${fmtNum(cap.material)}</span>` : '';
     const capturedHtml = cap.pieces.map((pc) => svgPiece(cap.enemy, pc)).join('');
     $(id).dataset.color = color;
+    const isMine = isOnline() && mySeatColor() === color;
+    const isOppVoice = isOnline() && online !== null && mySeatColor() !== null && mySeatColor() !== color && !!online.voice?.active;
+    const speakLvl = isOnline() && online
+      ? (isMine ? online.selfLevel : online.remoteLevel)
+      : 0;
     const presence = info.connected === null ? ''
       : `<span class="presence ${info.connected ? 'on' : 'off'}" title="${esc(info.connected ? L('on') : L('onlineOpponentDisconnected'))}" aria-hidden="true"></span>`;
+    const oppMuteBtn = isOppVoice && online
+      ? `<button type="button" class="opp-voice-mute${online.opponentAudioMuted ? ' muted' : ''}" id="btn-mute-opp-audio" aria-pressed="${online.opponentAudioMuted}" aria-label="${esc(online.opponentAudioMuted ? L('voiceUnmuteOpponent') : L('voiceMuteOpponent'))}" title="${esc(online.opponentAudioMuted ? L('voiceUnmuteOpponent') : L('voiceMuteOpponent'))}">${online.opponentAudioMuted ? ICONS.speakerOff : ICONS.sound}</button>`
+      : '';
+    const bubbleText = chatBubbles[color].text;
+    const bubbleHtml = bubbleText
+      ? `<button type="button" class="chat-bubble" data-open-chat="1" dir="auto" aria-label="${esc(bubbleText)}"><span>${esc(bubbleText)}</span></button>`
+      : '';
     $(id).innerHTML = `
-      <span class="avatar${info.speaking ? ' speaking' : ''}" aria-hidden="true">${info.avatarHtml}</span>
+      <span class="avatar${info.speaking ? ' speaking' : ''}" style="--speak-level:${speakLvl.toFixed(2)}" aria-hidden="true">${info.avatarHtml}<span class="speak-eq" aria-hidden="true"><i></i><i></i><i></i></span></span>
       <span class="who">
         <span class="name-line">
-          ${presence}<span class="name" dir="auto" title="${esc(info.name)}">${esc(info.name)}</span>${flagHtml(info.country, settings.lang)}
+          ${presence}<span class="name" dir="auto" title="${esc(info.name)}">${esc(info.name)}</span>${flagHtml(info.country, settings.lang)}${oppMuteBtn}
         </span>
         <span class="captured" role="img" aria-label="${esc(L('capturedLabel'))}: ${cap.pieces.length}">${capturedHtml}${mat}${info.rating !== null ? `<span class="rating-tag">${esc(L('eloLabel'))} ${fmtNum(info.rating)}</span>` : ''}</span>
       </span>
-      <span class="clock ${clocks ? '' : 'none'}" data-clock="${color}">${clocks ? formatClock(clocks[color]) : '∞'}</span>`;
+      <span class="clock ${clocks ? '' : 'none'}" data-clock="${color}">${clocks ? formatClock(clocks[color]) : '∞'}</span>
+      ${bubbleHtml}`;
+    $(id).querySelector('#btn-mute-opp-audio')?.addEventListener('click', () => {
+      if (!online?.voice) return;
+      online.opponentAudioMuted = online.voice.toggleOpponentAudioMuted();
+      toast(online.opponentAudioMuted ? L('voiceOpponentMutedLocal') : L('voiceUnmuteOpponent'));
+      renderBars();
+      updateVoiceStatusEl();
+    });
+    $(id).querySelector('[data-open-chat="1"]')?.addEventListener('click', () => goTab('chat'));
   }
   hydrateFlags();
   renderClocks();
@@ -1584,10 +1585,12 @@ document.addEventListener('keydown', (e) => {
 /* ---------------- PGN + share card ---------------- */
 function pgnText(): string {
   if (isOnline() && online?.serverPgn) return online.serverPgn;
-  const white = isOnline() ? (online?.table?.seats.white?.name ?? L('playerWhite'))
+  const whiteSeat = online?.table?.seats.white;
+  const blackSeat = online?.table?.seats.black;
+  const white = isOnline() ? (whiteSeat && typeof whiteSeat === 'object' ? whiteSeat.name : L('playerWhite'))
     : gameMode === 'local' ? L('playerWhite')
     : humanColor === 'w' ? displayName() : botDisplayName();
-  const black = isOnline() ? (online?.table?.seats.black?.name ?? L('playerBlack'))
+  const black = isOnline() ? (blackSeat && typeof blackSeat === 'object' ? blackSeat.name : L('playerBlack'))
     : gameMode === 'local' ? L('playerBlack')
     : humanColor === 'b' ? displayName() : botDisplayName();
   const op = openingFor(game.history());
@@ -1635,8 +1638,8 @@ async function shareGameCard(): Promise<void> {
   const ctx = canvas.getContext('2d');
   if (!ctx) { await copyPgn(); return; }
   const grad = ctx.createLinearGradient(0, 0, 0, H);
-  grad.addColorStop(0, BRAND.themeColor);
-  grad.addColorStop(1, BRAND.themeColor);
+  grad.addColorStop(0, '#262421');
+  grad.addColorStop(1, '#161512');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, W, H);
   ctx.strokeStyle = '#c9a24b';
@@ -1762,15 +1765,9 @@ function loadGoogleIdentityScript(): Promise<boolean> {
   return googleScriptPromise;
 }
 
-function handleGoogleCredential(
-  credential: string,
-  onDone?: () => void,
-  experience?: ExperienceLevel | null,
-): void {
-  void signInWithGoogle(credential, experience ?? currentExperience())
-    .then(async (res) => {
-      const exp = experience ?? currentExperience();
-      if (exp) await saveChosenExperience(exp);
+function handleGoogleCredential(credential: string, onDone?: () => void): void {
+  void signInWithGoogle(credential)
+    .then((res) => {
       if (profile && res.user.name && res.user.name !== profile.name) {
         void store.updateName(res.user.name).then((u) => { profile = u; renderBars(); });
       }
@@ -1795,7 +1792,6 @@ async function mountGoogleButton(
   container: HTMLElement,
   noteEl: HTMLElement | null,
   onSignedIn?: () => void,
-  getExperience?: () => ExperienceLevel | null,
 ): Promise<void> {
   const cfg = await getAuthConfig();
   if (!container.isConnected) return;
@@ -1833,7 +1829,7 @@ async function mountGoogleButton(
   gis.initialize({
     client_id: cfg.googleClientId,
     callback: (resp) => {
-      if (resp?.credential) handleGoogleCredential(resp.credential, onSignedIn, getExperience?.());
+      if (resp?.credential) handleGoogleCredential(resp.credential, onSignedIn);
       else toast(L('googleCancelled'));
     },
     cancel_on_tap_outside: true,
@@ -1991,17 +1987,15 @@ async function invite(): Promise<void> {
 
 function showOnboardingModal(): void {
   if (document.querySelector('.onboard-back')) return;
-  let chosenExp: ExperienceLevel = currentExperience() ?? 'beginner';
   const back = document.createElement('div');
   back.className = 'onboard-back';
   back.innerHTML = `
     <div class="onboard-card" role="dialog" aria-modal="true" aria-labelledby="ob-title">
       <div class="onboard-head">
-        <div class="onboard-mark" aria-hidden="true"><img src="/icons/logo-identity.png" alt="" width="30" height="48" /></div>
+        <div class="onboard-mark" aria-hidden="true">${pieceSvg(settings.pieceSet, 'w', 'k')}</div>
         <h2 id="ob-title">${esc(L('welcomeTitle'))}</h2>
         <p>${esc(L('welcomeSub'))}</p>
       </div>
-      <div id="ob-exp">${expOptionsHtml(chosenExp)}</div>
       <div class="onboard-google-slot" id="ob-google-slot"></div>
       <div class="onboard-google-note" id="ob-google-note" hidden></div>
       <div class="onboard-divider"><span>${esc(settings.lang === 'ar' ? 'أو' : 'or')}</span></div>
@@ -2015,10 +2009,9 @@ function showOnboardingModal(): void {
     </div>`;
   document.body.appendChild(back);
 
-  wireExpOptions(back, (exp) => { chosenExp = exp; });
   const slot = back.querySelector<HTMLElement>('#ob-google-slot');
   const note = back.querySelector<HTMLElement>('#ob-google-note');
-  if (slot) void mountGoogleButton(slot, note, () => back.remove(), () => chosenExp);
+  if (slot) void mountGoogleButton(slot, note, () => back.remove());
 
   const form = back.querySelector<HTMLFormElement>('#ob-guest-form');
   const input = back.querySelector<HTMLInputElement>('#ob-guest-name');
@@ -2026,19 +2019,19 @@ function showOnboardingModal(): void {
     e.preventDefault();
     const raw = (input?.value ?? '').trim();
     markOnboardingComplete();
-    void (async () => {
-      await saveChosenExperience(chosenExp);
-      if (raw) profile = await store.updateName(raw);
-      renderBars();
-      renderTab();
-    })();
+    if (raw) {
+      void store.updateName(raw).then((updated) => {
+        profile = updated;
+        renderBars();
+        renderTab();
+      });
+    }
     back.remove();
   });
 }
 
 function promptInviteGuestName(): Promise<void> {
   return new Promise<void>((resolve) => {
-    let chosenExp: ExperienceLevel = currentExperience() ?? 'beginner';
     const back = document.createElement('div');
     back.className = 'onboard-back';
     back.innerHTML = `
@@ -2050,26 +2043,28 @@ function promptInviteGuestName(): Promise<void> {
         </div>
         <form class="onboard-guest" id="inv-guest-form">
           <input id="inv-guest-name" type="text" maxlength="40" dir="auto" autocomplete="nickname"
-                 placeholder="${esc(L('guestNamePlaceholder'))}">
-          <div id="inv-exp">${expOptionsHtml(chosenExp)}</div>
+                 placeholder="${esc(L('guestNamePlaceholder'))}" autofocus>
           <button type="submit" class="btn primary play-now">${esc(L('inviteJoinBtn'))}</button>
         </form>
       </div>`;
     document.body.appendChild(back);
-    wireExpOptions(back, (exp) => { chosenExp = exp; });
     const input = back.querySelector<HTMLInputElement>('#inv-guest-name');
     const form = back.querySelector<HTMLFormElement>('#inv-guest-form');
     form?.addEventListener('submit', (e) => {
       e.preventDefault();
       const raw = (input?.value ?? '').trim();
       markOnboardingComplete();
-      void (async () => {
-        await saveChosenExperience(chosenExp);
-        if (raw) profile = await store.updateName(raw);
-        renderBars();
+      if (raw) {
+        void store.updateName(raw).then((updated) => {
+          profile = updated;
+          renderBars();
+          back.remove();
+          resolve();
+        });
+      } else {
         back.remove();
         resolve();
-      })();
+      }
     });
   });
 }
@@ -2257,22 +2252,22 @@ function applyRatingsDelta(ratings: unknown): void {
   const mine = online.mySeat;
   if (mine !== 'white' && mine !== 'black') return;
   const map = ratings as Record<string, unknown>;
-  // Ratings payload white/black IS the unified overall rating.
-  const direct = map[mine] as { before: number; after: number } | undefined;
-  const nested = (map.overall && typeof map.overall === 'object'
+  const overall = (map.overall && typeof map.overall === 'object'
     ? (map.overall as Record<string, { before: number; after: number } | undefined>)[mine]
     : undefined);
-  const entry = (direct && typeof direct.before === 'number' && typeof direct.after === 'number')
-    ? direct
-    : nested;
+  const category = map[mine] as { before: number; after: number } | undefined;
+  const entry = (overall && typeof overall.before === 'number' && typeof overall.after === 'number')
+    ? overall
+    : category;
   if (!entry || typeof entry.before !== 'number' || typeof entry.after !== 'number') return;
   ratingDelta = { before: entry.before, after: entry.after };
   // Keep cached unified online rating fresh immediately
-  const cached = storedUser();
-  if (cached) {
-    cached.rating = entry.after;
-    cached.ratings = { ...cached.ratings, overall: entry.after };
-    saveStoredUser(cached);
+  if (overall && typeof overall.after === 'number') {
+    const cached = storedUser();
+    if (cached) {
+      cached.ratings = { ...cached.ratings, overall: overall.after };
+      saveStoredUser(cached);
+    }
   }
   const numEl = document.querySelector<HTMLElement>('#rr-num');
   const deltaEl = document.querySelector<HTMLElement>('#rr-delta');
@@ -2285,34 +2280,88 @@ function applyRatingsDelta(ratings: unknown): void {
   }
 }
 
+function renderChatMsgHtml(m: ChatMsg): string {
+  const stateHtml = m.pending
+    ? `<span class="msg-state pending">${esc(L('chatPending'))}</span>`
+    : m.failed
+      ? `<span class="msg-state failed">${esc(m.errorNote || L('chatFailed'))} ${m.clientMsgId ? `<button type="button" class="msg-retry" data-retry-msg="${esc(m.clientMsgId)}">${esc(L('chatRetry'))}</button>` : ''}</span>`
+      : '';
+  return `<div class="msg ${m.from}${m.pending ? ' is-pending' : ''}${m.failed ? ' is-failed' : ''}" ${m.clientMsgId ? `data-cid="${esc(m.clientMsgId)}"` : ''}>`
+    + `<span class="from"><span dir="auto">${esc(m.name)}</span>${flagHtml(m.country ?? '', settings.lang)}</span>`
+    + `<span class="msg-text" dir="auto">${esc(m.text)}</span>${stateHtml}</div>`;
+}
+
+function rerenderOnlineChatLog(): void {
+  const log = document.querySelector<HTMLElement>('#chat-log[data-online="1"]');
+  if (!log) return;
+  const msgs = onlineChat.filter((m) => m.from === 'me' || !m.senderId || !mutedPlayers.has(m.senderId));
+  log.innerHTML = msgs.length === 0
+    ? `<div class="empty">${esc(L('onlineChatEmpty'))}</div>`
+    : msgs.map(renderChatMsgHtml).join('');
+  hydrateFlags(log);
+  bindChatRetryButtons(log);
+  log.scrollTop = log.scrollHeight;
+}
+
+function bindChatRetryButtons(root: ParentNode): void {
+  root.querySelectorAll<HTMLButtonElement>('[data-retry-msg]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cid = btn.dataset.retryMsg;
+      const entry = onlineChat.find((m) => m.clientMsgId === cid && m.failed);
+      if (!entry || !online) return;
+      entry.failed = false;
+      entry.errorNote = undefined;
+      if (!online.conn?.isOpen) {
+        entry.failed = true;
+        entry.errorNote = L('onlineReconnecting');
+        rerenderOnlineChatLog();
+        return;
+      }
+      entry.pending = true;
+      online.conn.send('chat', { text: entry.text, clientMsgId: entry.clientMsgId }, entry.clientMsgId);
+      rerenderOnlineChatLog();
+    });
+  });
+}
+
 function pushOnlineChat(entry: OnlineChatEntry): void {
   if (!online) return;
-  if (entry.from?.id && entry.from.id === online.myUserId) {
-    const optimistic = [...onlineChat].reverse()
-      .find((m) => m.pending && m.text === (entry.text ?? ''));
-    if (optimistic) {
-      optimistic.pending = false;
-      return; // server echo of our optimistic message
+  const msgId = typeof entry.msgId === 'string' ? entry.msgId : undefined;
+  const clientMsgId = typeof entry.clientMsgId === 'string' ? entry.clientMsgId : undefined;
+  if (msgId && seenChatMsgIds.has(msgId)) return;
+  if (msgId) seenChatMsgIds.add(msgId);
+
+  // Match outgoing echoes STRICTLY by stable clientMsgId (never by message text).
+  if (clientMsgId) {
+    const existing = onlineChat.find((m) => m.clientMsgId === clientMsgId);
+    if (existing) {
+      existing.pending = false;
+      existing.failed = false;
+      existing.errorNote = undefined;
+      existing.msgId = msgId;
+      rerenderOnlineChatLog();
+      return;
     }
   }
+
   const senderId = entry.from?.id;
+  const fromMe = Boolean(senderId && senderId === online.myUserId);
   const msg: ChatMsg = {
-    from: senderId && senderId === online.myUserId ? 'me' : 'them',
+    from: fromMe ? 'me' : 'them',
     name: entry.from?.name ?? L('guest'),
     text: entry.text ?? '',
     country: entry.from?.country ?? '',
+    msgId,
+    clientMsgId,
     senderId,
   };
   onlineChat.push(msg);
-  if (msg.from === 'them' && senderId && mutedPlayers.has(senderId)) return;
-  if (msg.from === 'them') playSound('notify');
-  const log = document.querySelector<HTMLElement>('#chat-log[data-online="1"]');
-  if (log) {
-    log.insertAdjacentHTML('beforeend',
-      `<div class="msg ${msg.from}"><span class="from"><span dir="auto">${esc(msg.name)}</span>${flagHtml(msg.country, settings.lang)}</span>${esc(msg.text)}</div>`);
-    hydrateFlags(log);
-    log.scrollTop = log.scrollHeight;
+  if (!fromMe && senderId && mutedPlayers.has(senderId)) return;
+  if (!fromMe) playSound('notify');
+  if (entry.seat === 'white' || entry.seat === 'black') {
+    showChatBubble(seatToColor(entry.seat), msg.text);
   }
+  rerenderOnlineChatLog();
 }
 
 function handleVoiceSignal(data: Record<string, unknown>): void {
@@ -2383,12 +2432,17 @@ function handleOnlineEvent(state: OnlineState, type: string, data: Record<string
         state.rematchTheirs = [...rematch].some((seat) => seat !== colorToSeat(mine));
       }
       onlineChat.length = 0;
+      seenChatMsgIds.clear();
       for (const entry of (data.chat as OnlineChatEntry[] | undefined) ?? []) {
+        if (entry.msgId) seenChatMsgIds.add(entry.msgId);
         onlineChat.push({
           from: entry.from?.id === state.myUserId ? 'me' : 'them',
           name: entry.from?.name ?? L('guest'),
           text: entry.text ?? '',
           country: entry.from?.country ?? '',
+          msgId: entry.msgId,
+          clientMsgId: entry.clientMsgId,
+          senderId: entry.from?.id,
         });
       }
       const finished = tableState() === 'finished' || g?.status === 'finished';
@@ -2441,8 +2495,10 @@ function handleOnlineEvent(state: OnlineState, type: string, data: Record<string
       else if (state.table) state.table.state = 'playing';
       // Rematch swaps seats server-side: re-derive our seat by identity.
       if (state.table && state.myUserId) {
-        if (state.table.seats.white?.id === state.myUserId) state.mySeat = 'white';
-        else if (state.table.seats.black?.id === state.myUserId) state.mySeat = 'black';
+        const wSeat = state.table.seats.white;
+        const bSeat = state.table.seats.black;
+        if (wSeat && typeof wSeat === 'object' && wSeat.id === state.myUserId) state.mySeat = 'white';
+        else if (bSeat && typeof bSeat === 'object' && bSeat.id === state.myUserId) state.mySeat = 'black';
         const mineNow = mySeatColor();
         if (mineNow) { humanColor = mineNow; orientation = mineNow; }
       }
@@ -2625,6 +2681,27 @@ function handleOnlineEvent(state: OnlineState, type: string, data: Record<string
         renderOnlineBanner();
       } else if (code === 'not_your_turn') {
         toast(L('onlineNotYourTurn'));
+      } else if (code === 'rate_limited' && refId && onlineChat.some((m) => m.clientMsgId === refId)) {
+        const entry = onlineChat.find((m) => m.clientMsgId === refId);
+        if (entry) {
+          const waitSec = typeof data.retryAfterMs === 'number'
+            ? Math.max(1, Math.ceil(data.retryAfterMs / 1000)) : 0;
+          entry.pending = false;
+          entry.failed = true;
+          entry.errorNote = waitSec > 0
+            ? `${L('chatRateLimited')} (${waitSec}s)`
+            : L('chatRateLimited');
+          rerenderOnlineChatLog();
+        }
+        toast(L('chatRateLimited'));
+      } else if (refId && onlineChat.some((m) => m.clientMsgId === refId)) {
+        const entry = onlineChat.find((m) => m.clientMsgId === refId);
+        if (entry) {
+          entry.pending = false;
+          entry.failed = true;
+          entry.errorNote = L('chatFailed');
+          rerenderOnlineChatLog();
+        }
       } else if (code.startsWith('takeback') || code === 'draw_cooldown' || code === 'rate_limited') {
         takebackPending = false;
         state.drawOfferMine = false;
@@ -2672,8 +2749,17 @@ function doOnlineMove(from: Square, to: Square, promotion?: PieceSymbol): void {
   renderAll();
 }
 
+function setTableUrlParam(code: string | null): void {
+  try {
+    const url = new URL(window.location.href);
+    if (code) url.searchParams.set('table', code);
+    else url.searchParams.delete('table');
+    window.history.replaceState(null, '', url.toString());
+  } catch { /* URL API unavailable — refresh-rejoin just won't happen */ }
+}
+
 async function ensureOnlineGuest() {
-  return ensureGuest(displayName(), currentExperience());
+  return ensureGuest(displayName(), profile?.country ?? '');
 }
 
 /**
@@ -2711,10 +2797,13 @@ async function joinOnlineTable(code: string, desired: Seat | 'auto'): Promise<vo
     voiceFailure: null,
     voiceMuted: false,
     remoteMuted: false,
+    opponentAudioMuted: false,
     opponentVoiceWaiting: false,
     pendingVoiceSignals: [],
     speakingSelf: false,
     speakingRemote: false,
+    selfLevel: 0,
+    remoteLevel: 0,
   };
   online = state;
   gameMode = 'online';
@@ -2727,10 +2816,13 @@ async function joinOnlineTable(code: string, desired: Seat | 'auto'): Promise<vo
   clocks = null;
   clockStarted = false;
   onlineChat.length = 0;
+  seenChatMsgIds.clear();
+  clearChatBubbles();
   clearSelection();
   clearPremove();
   closeResultDialog();
-  showGame(); // pushes the game entry with ?table=CODE
+  setTableUrlParam(cleanCode);
+  showGame();
   renderBoard(true);
   renderAll();
   window.scrollTo({ top: 0 });
@@ -2740,9 +2832,8 @@ async function joinOnlineTable(code: string, desired: Seat | 'auto'): Promise<vo
     const user = await ensureOnlineGuest();
     if (online !== state) return;
     state.myUserId = user.id;
-    // Resolve the seat from the table itself when we can: our own seat
-    // if the server already seated us (create/quickmatch), else a free
-    // seat for 'auto', else spectator.
+    // Resolve the seat cleanly using `yourSeat` (authenticated REST API field),
+    // never treating boolean privacy seats as objects with `.id`.
     try {
       const table = await getTable(cleanCode);
       if (online !== state) return;
@@ -2752,9 +2843,13 @@ async function joinOnlineTable(code: string, desired: Seat | 'auto'): Promise<vo
       const seatId = (v: unknown): string | null =>
         v && typeof v === 'object' && 'id' in (v as Record<string, unknown>)
           ? String((v as Record<string, unknown>).id) : null;
-      if (seatId(rawSeats.white) === user.id) seat = 'white';
-      else if (seatId(rawSeats.black) === user.id) seat = 'black';
-      else if (desired === 'auto') {
+      if (table.yourSeat === 'white' || table.yourSeat === 'black') {
+        seat = table.yourSeat;
+      } else if (seatId(rawSeats.white) === user.id) {
+        seat = 'white';
+      } else if (seatId(rawSeats.black) === user.id) {
+        seat = 'black';
+      } else if (desired === 'auto') {
         seat = !rawSeats.white ? 'white' : !rawSeats.black ? 'black' : 'spectator';
       } else if ((desired === 'white' || desired === 'black') && rawSeats[desired]) {
         seat = 'spectator';
@@ -2808,37 +2903,32 @@ function leaveOnlineTable(startBot: boolean): void {
   stopVoiceOn(state);
   state.conn?.close();
   onlineChat.length = 0;
+  seenChatMsgIds.clear();
+  clearChatBubbles();
+  setTableUrlParam(null);
   gameMode = settings.mode;
-  // Drop ?table=CODE from the URL so a refresh does not rejoin.
-  if (nav && (nav.current().view === 'game' || nav.current().view === 'chat')) {
-    nav.replace({ view: nav.current().view, tableCode: null });
-  }
   if (startBot) {
     startGame();
     toast(L('localGameNote'));
   }
 }
 
-async function createOnlineTable(input?: {
-  initialMs: number | null; incrementMs: number; rated: boolean;
-  visibility: 'public' | 'private'; seat: SeatColor | 'random';
-}): Promise<void> {
+async function createOnlineTable(): Promise<void> {
   if (tablesUi.busy) return;
   tablesUi.busy = true;
   renderTab();
   try {
     await ensureOnlineGuest();
     const preset = TC_PRESETS[tableForm.tcIndex];
-    const chosen = input ?? {
+    const { code, table } = await createTable({
       initialMs: preset.minutes === null ? null : preset.minutes * 60_000,
       incrementMs: preset.increment * 1000,
       rated: preset.minutes === null ? false : tableForm.rated,
       visibility: tableForm.visibility,
       seat: tableForm.seat,
-    };
-    const { code, table } = await createTable(chosen);
+    });
     toast(L('createTableNote'));
-    await joinOnlineTable(code, table.seat ?? (chosen.seat === 'random' ? 'auto' : chosen.seat));
+    await joinOnlineTable(code, table.seat ?? (tableForm.seat === 'random' ? 'auto' : tableForm.seat));
   } catch (err) {
     toast(err instanceof OnlineError && err.offline ? L('onlineOffline') : L('onlineErrorGeneric'));
   } finally {
@@ -2976,8 +3066,11 @@ function stopVoiceOn(state: OnlineState): void {
   state.voiceState = 'idle';
   state.voiceFailure = null;
   state.voiceMuted = false;
+  state.opponentAudioMuted = false;
   state.speakingSelf = false;
   state.speakingRemote = false;
+  state.selfLevel = 0;
+  state.remoteLevel = 0;
   state.pendingVoiceSignals = [];
   state.opponentVoiceWaiting = false;
 }
@@ -2990,8 +3083,11 @@ function stopVoice(sendBye: boolean): void {
   online.voiceState = 'idle';
   online.voiceFailure = null;
   online.voiceMuted = false;
+  online.opponentAudioMuted = false;
   online.speakingSelf = false;
   online.speakingRemote = false;
+  online.selfLevel = 0;
+  online.remoteLevel = 0;
   if (wasActive) {
     renderBars();
     renderVoiceButton();
@@ -3032,14 +3128,22 @@ function startVoice(): void {
       renderOnlineBanner();
       renderBars();
     },
-    onSpeaking: (self, remote) => {
+    onSpeaking: (self, remote, selfLevel, remoteLevel) => {
       if (online !== state) return;
       state.speakingSelf = self;
       state.speakingRemote = remote;
+      state.selfLevel = selfLevel;
+      state.remoteLevel = remoteLevel;
       document.querySelectorAll<HTMLElement>('.player-bar[data-color]').forEach((bar) => {
         const color = bar.dataset.color as Color;
-        const speaking = mySeatColor() === color ? self : remote;
-        bar.querySelector('.avatar')?.classList.toggle('speaking', speaking);
+        const isMine = mySeatColor() === color;
+        const speaking = isMine ? self : remote;
+        const lvl = isMine ? selfLevel : remoteLevel;
+        const av = bar.querySelector<HTMLElement>('.avatar');
+        if (av) {
+          av.classList.toggle('speaking', speaking);
+          av.style.setProperty('--speak-level', lvl.toFixed(2));
+        }
       });
     },
     onRemoteMuted: (muted) => {
@@ -3050,6 +3154,9 @@ function startVoice(): void {
   });
   state.voice = call;
   state.voiceMuted = false;
+  state.opponentAudioMuted = false;
+  state.selfLevel = 0;
+  state.remoteLevel = 0;
   renderVoiceButton();
   updateVoiceStatusEl();
   void call.start(buffered);
@@ -3161,7 +3268,7 @@ function renderOnlineBanner(): void {
         ? `<button class="btn small primary" data-banner="rematch">${esc(L('onlineRematchAccept'))}</button>` : ''}
       <button class="btn small" data-banner="leave">${esc(L('onlineLeave'))}</button>
     </div>`;
-  } else if (onlinePlaying() && opp && opp.connected === false) {
+  } else if (onlinePlaying() && opp && typeof opp === 'object' && opp.connected === false) {
     html = `<div class="banner-row"><span class="conn-dot off"></span>${esc(L('onlineOpponentDisconnected'))}</div>`;
   } else if (state.opponentVoiceWaiting && mine) {
     html = `<div class="banner-row"><span>${esc(L('voicePeerJoined'))}</span>
@@ -3235,37 +3342,41 @@ function applySettingChange(restartIfIdle = true): void {
 
 function renderHomeTab(body: HTMLElement): void {
   const p = profile;
-  const ou = storedUser();
-  const stats = ou && typeof ou.overallGames === 'number' && ou.overallGames > 0
-    ? {
-      games: ou.overallGames,
-      wins: ou.overallWins ?? 0,
-      draws: ou.overallDraws ?? 0,
-      losses: ou.overallLosses ?? 0,
-    }
-    : p
-      ? { games: p.overall.games, wins: p.overall.wins, draws: p.overall.draws, losses: p.overall.losses }
-      : { games: 0, wins: 0, draws: 0, losses: 0 };
+  const cats = ['bullet', 'blitz', 'rapid', 'classical'] as const;
+  const totals = p ? cats.reduce((acc, c) => ({
+    games: acc.games + p.ratings[c].games,
+    wins: acc.wins + p.ratings[c].wins,
+    draws: acc.draws + p.ratings[c].draws,
+    losses: acc.losses + p.ratings[c].losses,
+  }), { games: 0, wins: 0, draws: 0, losses: 0 }) : { games: 0, wins: 0, draws: 0, losses: 0 };
+  const onlineUser = storedUser();
+  const onlineOverall = typeof onlineUser?.ratings.overall === 'number' ? onlineUser.ratings.overall : 1500;
+  const mainRating = onlineUser ? onlineOverall : (p ? p.ratings[categoryFor(gameTc.minutes)].rating : 1500);
+  const mainRatingLabel = onlineUser ? L('onlineRatingLabel') : L('eloLabel');
   const resultLabel = (r: GameResult): string =>
     r === 'win' ? L('resultWin') : r === 'loss' ? L('resultLoss') : L('resultDraw');
   body.innerHTML = `
     <div class="home-chip">
-      <div class="big-avatar" aria-hidden="true">${myAvatarHtml()}</div>
+      <div class="big-avatar" aria-hidden="true">${avatarHtml(p?.avatar ?? '♞', 'w')}</div>
       <div class="home-chip-text">
-        <div class="home-name"><span dir="auto">${esc(displayName())}</span>${flagHtml(myCountry(), settings.lang)}</div>
-        <div class="home-rating">${esc(L('ratingOverall'))} ${fmtNum(myOverallRating())}</div>
+        <div class="home-name"><span dir="auto">${esc(displayName())}</span>${flagHtml(p?.country ?? '', settings.lang)}</div>
+        <div class="home-rating">${esc(mainRatingLabel)} ${fmtNum(mainRating)}</div>
       </div>
     </div>
     <button class="btn primary play-now home-main" id="home-play">${esc(L('playNow'))}</button>
+    <div class="home-actions">
+      <button class="btn" id="home-invite">${esc(L('inviteFriend'))}</button>
+      <button class="btn" id="home-tables">${esc(L('browseTables'))}</button>
+    </div>
     <p class="field-note">${esc(L('guestFullPlay'))}</p>
-    ${stats.games > 0 ? `
+    ${totals.games > 0 ? `
     <div class="section-block">
-      <h3>${esc(L('yourStats'))}</h3>
+      <h3>${esc(L('localBotStatsLabel'))}</h3>
       <div class="home-stats">
-        <div><strong>${fmtNum(stats.games)}</strong><span>${esc(L('games'))}</span></div>
-        <div><strong>${fmtNum(stats.wins)}</strong><span>${esc(L('wins'))}</span></div>
-        <div><strong>${fmtNum(stats.draws)}</strong><span>${esc(L('draws'))}</span></div>
-        <div><strong>${fmtNum(stats.losses)}</strong><span>${esc(L('losses'))}</span></div>
+        <div><strong>${fmtNum(totals.games)}</strong><span>${esc(L('games'))}</span></div>
+        <div><strong>${fmtNum(totals.wins)}</strong><span>${esc(L('wins'))}</span></div>
+        <div><strong>${fmtNum(totals.draws)}</strong><span>${esc(L('draws'))}</span></div>
+        <div><strong>${fmtNum(totals.losses)}</strong><span>${esc(L('losses'))}</span></div>
       </div>
     </div>` : ''}
     <div class="section-block">
@@ -3282,6 +3393,8 @@ function renderHomeTab(body: HTMLElement): void {
           </button>`).join('')}
     </div>`;
   body.querySelector('#home-play')?.addEventListener('click', () => goTab('play'));
+  body.querySelector('#home-invite')?.addEventListener('click', () => void startFriendInvite());
+  body.querySelector('#home-tables')?.addEventListener('click', () => goTab('tables'));
   body.querySelectorAll<HTMLButtonElement>('[data-history]').forEach((b) => {
     b.addEventListener('click', () => {
       const h = profile?.history[Number(b.dataset.history)];
@@ -3323,22 +3436,27 @@ function renderPlayTab(body: HTMLElement): void {
     </div>` : ''}
     ${playChoice === 'online' ? `
     <div class="field"><label>${esc(L('onlineRated'))} / ${esc(L('onlineCasual'))}</label>
-      ${segButtons('play-rated', [
-        { value: 'rated', label: L('onlineRated') },
-        { value: 'casual', label: L('onlineCasual') },
-      ], tableForm.rated ? 'rated' : 'casual')}
+      ${isUntimedPresetIndex(settings.tcIndex)
+        ? `<div class="seg"><button type="button" disabled>${esc(L('onlineRated'))}</button><button type="button" class="active">${esc(L('onlineCasual'))}</button></div>`
+        : segButtons('play-rated', [
+          { value: 'rated', label: L('onlineRated') },
+          { value: 'casual', label: L('onlineCasual') },
+        ], tableForm.rated ? 'rated' : 'casual')}
     </div>` : ''}
-    <div class="field"><label for="tc-select">${esc(L('timeControl'))}</label>
-      <select id="tc-select">
-        ${TC_PRESETS.map((tc, i) =>
-          `<option value="${i}" ${i === settings.tcIndex ? 'selected' : ''}>${esc(tcLabel(tc))}${tc.increment ? ` (${tc.increment} ${esc(L('increment'))})` : ''}</option>`).join('')}
-      </select>
+    <div class="field"><label>${esc(L('timeControl'))}</label>
+      ${renderTimeControlPicker({
+        idPrefix: 'play-tc-picker',
+        selectedIndex: settings.tcIndex,
+        lang: settings.lang,
+        label: L('timeControl'),
+      })}
     </div>
     <button class="btn primary play-now home-main" id="btn-start-game" ${tablesUi.busy ? 'disabled' : ''}>${esc(
       playChoice === 'friend' ? L('inviteFriend')
         : playChoice === 'online' ? L('findOpponent')
           : L('startGame'),
     )}</button>
+    <button class="btn" id="btn-browse-tables">${esc(L('browseTables'))}</button>
     <p class="field-note">${esc(L('guestFullPlay'))}</p>`;
 
   body.querySelectorAll<HTMLButtonElement>('[data-play-choice]').forEach((b) => {
@@ -3351,11 +3469,13 @@ function renderPlayTab(body: HTMLElement): void {
       renderTab();
     });
   });
+  body.querySelector('#btn-browse-tables')?.addEventListener('click', () => goTab('tables'));
   body.querySelector('#btn-start-game')?.addEventListener('click', () => {
     if (playChoice === 'friend') {
       void startFriendInvite();
     } else if (playChoice === 'online') {
       tableForm.tcIndex = settings.tcIndex;
+      if (isUntimedPresetIndex(tableForm.tcIndex)) tableForm.rated = false;
       void quickOnlineMatch();
     } else {
       settings.mode = playChoice;
@@ -3369,15 +3489,18 @@ function renderPlayTab(body: HTMLElement): void {
       const value = b.dataset.value as string;
       if (name === 'level') settings.level = value as BotLevel;
       else if (name === 'color') settings.colorChoice = value as ColorChoice;
-      else if (name === 'play-rated') tableForm.rated = value === 'rated';
+      else if (name === 'play-rated' && !isUntimedPresetIndex(settings.tcIndex)) tableForm.rated = value === 'rated';
       else return;
       saveSettings();
       renderTab();
     });
   });
-  body.querySelector<HTMLSelectElement>('#tc-select')?.addEventListener('change', (e) => {
-    settings.tcIndex = Number((e.target as HTMLSelectElement).value);
+  bindTimeControlPicker(body, 'play-tc-picker', (idx) => {
+    settings.tcIndex = idx;
+    tableForm.tcIndex = idx;
+    if (isUntimedPresetIndex(idx)) tableForm.rated = false;
     saveSettings();
+    renderTab();
   });
 }
 function renderSettingsTab(body: HTMLElement): void {
@@ -3517,593 +3640,31 @@ function renderSettingsTab(body: HTMLElement): void {
   });
 }
 
-/* ---------------- learn tab (academy, lazy-loaded) ---------------- */
-type AcademyModule = typeof import('./academy');
-type PuzzleSessionT = ReturnType<AcademyModule['createPuzzleSession']>;
-type PuzzleT = AcademyModule['ACADEMY_PUZZLES'][number];
-type OpeningLessonT = AcademyModule['OPENING_LESSONS'][number];
-type OpeningStateT = ReturnType<AcademyModule['createOpeningState']>;
-type AcademyProgressT = ReturnType<AcademyModule['emptyProgress']>;
-
-let academyMod: AcademyModule | null = null;
-let academyLoading = false;
-let academyError = false;
-const ACADEMY_KEY = 'keshat-academy-v1';
-let academyProgress: AcademyProgressT | null = null;
-let academySolvedIds = new Set<string>();
-let learnView: 'home' | 'puzzle' | 'opening' = 'home';
-let learnBand: string | null = null;
-let learnTheme = 'all';
-let puzzleSession: PuzzleSessionT | null = null;
-let puzzleSelected: Square | null = null;
-let puzzleHintText = '';
-let puzzleHintSquares: string[] = [];
-let puzzleStatusText = '';
-let puzzleRecorded = false;
-let puzzleGaveUp = false;
-let puzzlePendingPromo: { from: Square; to: Square } | null = null;
-let openingLesson: OpeningLessonT | null = null;
-let openingState: OpeningStateT | null = null;
-
-function loadAcademyStore(mod: AcademyModule): void {
-  academyProgress = mod.emptyProgress();
-  academySolvedIds = new Set();
-  try {
-    const raw = localStorage.getItem(ACADEMY_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as {
-      progress?: Partial<AcademyProgressT>; solvedIds?: unknown;
-    };
-    if (parsed.progress && typeof parsed.progress === 'object') {
-      academyProgress = { ...mod.emptyProgress(), ...parsed.progress };
-    }
-    if (Array.isArray(parsed.solvedIds)) {
-      academySolvedIds = new Set(parsed.solvedIds.filter((x): x is string => typeof x === 'string'));
-    }
-  } catch { /* fresh progress */ }
-}
-function saveAcademyStore(): void {
-  try {
-    localStorage.setItem(ACADEMY_KEY, JSON.stringify({
-      progress: academyProgress, solvedIds: [...academySolvedIds],
-    }));
-  } catch { /* private mode */ }
-}
-async function loadAcademy(): Promise<void> {
-  if (academyMod || academyLoading) return;
-  academyLoading = true;
-  academyError = false;
-  try {
-    academyMod = await import('./academy');
-    loadAcademyStore(academyMod);
-  } catch {
-    academyError = true;
-  } finally {
-    academyLoading = false;
-    if (activeTab === 'learn') renderTab();
-  }
-}
-
-const BAND_LABEL_EN: Record<string, string> = {
-  under1000: 'Under 1000', '1000-1399': '1000–1399',
-  '1400-1799': '1400–1799', '1800plus': '1800+',
-};
-function bandLabel(mod: AcademyModule, band: string): string {
-  return settings.lang === 'ar'
-    ? (mod.RATING_BAND_LABEL_AR as Record<string, string>)[band] ?? band
-    : BAND_LABEL_EN[band] ?? band;
-}
-function themeLabel(mod: AcademyModule, theme: string): string {
-  const info = mod.themeInfo(theme);
-  return settings.lang === 'ar' ? info.nameAr : info.nameEn;
-}
-
-/** Small static/clickable board reusing the main board square styling. */
-function miniBoardHtml(
-  fen: string,
-  orient: Color,
-  opts: {
-    selected?: Square | null; lastFrom?: string; lastTo?: string;
-    hintSquares?: string[]; legalTargets?: Square[]; interactive?: boolean;
-  } = {},
-): string {
-  const chess = new Chess(fen);
-  const cells: string[] = [];
-  for (let row = 0; row < 8; row++) {
-    for (let col = 0; col < 8; col++) {
-      const file = orient === 'w' ? col : 7 - col;
-      const rank = orient === 'w' ? 7 - row : row;
-      const sq = `${'abcdefgh'[file]}${rank + 1}` as Square;
-      const piece = chess.get(sq);
-      const classes = [
-        'sq', (file + rank) % 2 === 1 ? 'light' : 'dark',
-        opts.selected === sq ? 'selected' : '',
-        opts.lastFrom === sq || opts.lastTo === sq ? 'last' : '',
-        opts.hintSquares?.includes(sq) ? 'hint-sq' : '',
-      ].join(' ');
-      const dot = opts.legalTargets?.includes(sq)
-        ? `<span class="dot${piece ? ' capture' : ''}"><i></i></span>` : '';
-      const inner = `${piece ? `<span style="display:block;width:100%;height:100%;pointer-events:none">${svgPiece(piece.color, piece.type)}</span>` : ''}${dot}`;
-      const style = `left:${col * 12.5}%;top:${row * 12.5}%;border:0;padding:0;margin:0;cursor:${opts.interactive ? 'pointer' : 'default'}`;
-      cells.push(opts.interactive
-        ? `<button type="button" class="${classes}" data-sq="${sq}" style="${style}" aria-label="${sq}">${inner}</button>`
-        : `<div class="${classes}" style="${style}">${inner}</div>`);
-    }
-  }
-  return `<div class="puzzle-board"><div class="board style-${settings.style} no-coords" dir="ltr">${cells.join('')}</div></div>`;
-}
-
-function startPuzzle(mod: AcademyModule, puzzle: PuzzleT): void {
-  puzzleSession = mod.createPuzzleSession(puzzle);
-  puzzleSelected = null;
-  puzzleHintText = '';
-  puzzleHintSquares = [];
-  puzzleRecorded = false;
-  puzzleGaveUp = false;
-  puzzlePendingPromo = null;
-  puzzleStatusText = puzzle.playerColor === 'w' ? L('puzzleYourMoveWhite') : L('puzzleYourMoveBlack');
-  learnView = 'puzzle';
-  renderTab();
-}
-function pickPuzzle(mod: AcademyModule, pool: PuzzleT[]): PuzzleT | null {
-  if (pool.length === 0) return null;
-  const unsolved = pool.filter((p) => !academySolvedIds.has(p.id));
-  return (unsolved.length > 0 ? unsolved : pool)[0];
-}
-function dailyPuzzle(mod: AcademyModule): PuzzleT | null {
-  const band = mod.ratingBand(myOverallRating());
-  const pool = mod.puzzlesByBand(band);
-  const unsolved = pool.filter((p) => !academySolvedIds.has(p.id));
-  const source = unsolved.length > 0 ? unsolved : pool;
-  if (source.length === 0) return null;
-  const day = new Date().toISOString().slice(0, 10);
-  let hash = 0;
-  for (const ch of day) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-  return source[hash % source.length];
-}
-function recordPuzzleOnce(mod: AcademyModule, solved: boolean): void {
-  if (!puzzleSession || puzzleRecorded || !academyProgress) return;
-  puzzleRecorded = true;
-  academyProgress = mod.recordPuzzleResult(academyProgress, puzzleSession.puzzle, {
-    ...mod.sessionOutcome(puzzleSession), solved,
-  });
-  if (solved) academySolvedIds.add(puzzleSession.puzzle.id);
-  saveAcademyStore();
-}
-
-function renderPuzzleView(mod: AcademyModule, body: HTMLElement): void {
-  const session = puzzleSession;
-  if (!session) { learnView = 'home'; renderLearnTab(body); return; }
-  const puzzle = session.puzzle;
-  const finished = session.status === 'solved' || puzzleGaveUp;
-  const legalTargets = puzzleSelected && !finished
-    ? new Chess(session.fen).moves({ square: puzzleSelected, verbose: true }).map((m) => m.to)
-    : [];
-  const explanation = finished ? `
-    <div class="academy-card">
-      <h3>${esc(L('puzzleExplanation'))}</h3>
-      ${mod.explainPuzzleAr(puzzle).map((line) => `<p dir="auto">${esc(line)}</p>`).join('')}
-      ${puzzleGaveUp ? `<p dir="ltr">${esc(mod.remainingSolutionSan(session).join(' '))}</p>` : ''}
-    </div>` : '';
-  body.innerHTML = `
-  <div class="academy">
-    <div class="academy-actions">
-      <button class="btn small" id="learn-back">${esc(L('backToLearn'))}</button>
-    </div>
-    <div class="puzzle-card">
-      <div class="puzzle-meta">
-        <span>${esc(L('puzzleRating'))}: ${fmtNum(puzzle.rating)}</span>
-        <span>${esc(L('puzzleTheme'))}: ${esc(themeLabel(mod, mod.primaryTheme(puzzle)))}</span>
-        <span>${esc(bandLabel(mod, puzzle.band))}</span>
-      </div>
-      <div class="puzzle-status ${session.status === 'solved' ? 'solved' : ''}" role="status">${esc(puzzleStatusText)}</div>
-      ${miniBoardHtml(session.fen, puzzle.playerColor, {
-        selected: puzzleSelected,
-        hintSquares: puzzleHintSquares,
-        legalTargets,
-        interactive: !finished,
-      })}
-      ${puzzlePendingPromo ? `
-      <div class="puzzle-actions" role="group" aria-label="${esc(L('promotion'))}">
-        ${(['q', 'r', 'b', 'n'] as PieceSymbol[]).map((pc) =>
-          `<button class="btn" data-promo="${pc}" aria-label="${esc(pieceName(pc))}">${svgPiece(puzzle.playerColor, pc)}</button>`).join('')}
-      </div>` : ''}
-      ${puzzleHintText ? `<div class="puzzle-hint" dir="auto">${esc(puzzleHintText)}</div>` : ''}
-      <div class="puzzle-actions">
-        ${finished
-          ? `<button class="btn primary" id="puzzle-next">${esc(L('nextPuzzle'))}</button>`
-          : `<button class="btn" id="puzzle-hint-btn">${esc(L('puzzleHintBtn'))} (${fmtNum(Math.min(session.hintsUsed + 1, 4))}/4)</button>
-             <button class="btn" id="puzzle-give-up">${esc(L('puzzleGiveUp'))}</button>`}
-      </div>
-    </div>
-    ${explanation}
-  </div>`;
-
-  body.querySelector('#learn-back')?.addEventListener('click', () => {
-    learnView = 'home';
-    renderTab();
-  });
-  body.querySelector('#puzzle-next')?.addEventListener('click', () => {
-    const band = learnBand ?? puzzle.band;
-    let pool = mod.puzzlesByBand(band as PuzzleT['band'])
-      .filter((p) => p.id !== puzzle.id && (learnTheme === 'all' || p.themes.includes(learnTheme)));
-    let next = pickPuzzle(mod, pool);
-    if (!next) {
-      pool = mod.ACADEMY_PUZZLES.filter((p) => p.id !== puzzle.id);
-      next = pickPuzzle(mod, pool);
-    }
-    if (next) startPuzzle(mod, next);
-  });
-  body.querySelector('#puzzle-hint-btn')?.addEventListener('click', () => {
-    if (!puzzleSession) return;
-    const { session: updated, hint } = mod.requestHint(puzzleSession);
-    puzzleSession = updated;
-    if (hint) {
-      puzzleHintText = hint.textAr;
-      puzzleHintSquares = [hint.fromSquare, hint.toSquare].filter((x): x is string => !!x);
-    }
-    renderTab();
-  });
-  body.querySelector('#puzzle-give-up')?.addEventListener('click', () => {
-    if (!puzzleSession) return;
-    puzzleGaveUp = true;
-    puzzleSelected = null;
-    puzzlePendingPromo = null;
-    puzzleStatusText = L('puzzleGaveUp');
-    recordPuzzleOnce(mod, false);
-    renderTab();
-  });
-  const attempt = (from: Square, to: Square, promo?: PieceSymbol): void => {
-    if (!puzzleSession) return;
-    const outcome = mod.tryPuzzleMove(puzzleSession, `${from}${to}${promo ?? ''}`);
-    puzzleSession = outcome.session;
-    puzzleSelected = null;
-    puzzlePendingPromo = null;
-    if (outcome.result === 'correct') {
-      playSound(outcome.completed ? 'victory' : 'move');
-      puzzleStatusText = outcome.completed ? L('puzzleSolved') : L('puzzleCorrect');
-      puzzleHintText = '';
-      puzzleHintSquares = [];
-      if (outcome.completed) recordPuzzleOnce(mod, true);
-    } else if (outcome.result === 'wrong') {
-      playSound('illegal');
-      puzzleStatusText = L('puzzleWrong');
-    }
-    renderTab();
-  };
-  body.querySelectorAll<HTMLButtonElement>('[data-promo]').forEach((b) => {
-    b.addEventListener('click', () => {
-      if (puzzlePendingPromo) {
-        attempt(puzzlePendingPromo.from, puzzlePendingPromo.to, b.dataset.promo as PieceSymbol);
-      }
-    });
-  });
-  body.querySelectorAll<HTMLButtonElement>('[data-sq]').forEach((b) => {
-    b.addEventListener('click', () => {
-      if (!puzzleSession || puzzleSession.status === 'solved' || puzzleGaveUp) return;
-      const sq = b.dataset.sq as Square;
-      const chess = new Chess(puzzleSession.fen);
-      const piece = chess.get(sq);
-      if (puzzleSelected && sq !== puzzleSelected) {
-        const moving = chess.get(puzzleSelected);
-        const isPromo = moving?.type === 'p' && (sq[1] === '8' || sq[1] === '1');
-        const legal = chess.moves({ square: puzzleSelected, verbose: true })
-          .some((m) => m.to === sq);
-        if (legal && isPromo) {
-          puzzlePendingPromo = { from: puzzleSelected, to: sq };
-          renderTab();
-          return;
-        }
-        if (legal) { attempt(puzzleSelected, sq); return; }
-      }
-      if (piece && piece.color === puzzle.playerColor) {
-        puzzleSelected = puzzleSelected === sq ? null : sq;
-        puzzlePendingPromo = null;
-        playSound('select');
-        renderTab();
-      } else if (puzzleSelected) {
-        attempt(puzzleSelected, sq);
-      }
-    });
-  });
-}
-
-function renderOpeningView(mod: AcademyModule, body: HTMLElement): void {
-  const lesson = openingLesson;
-  if (!lesson || !openingState) { learnView = 'home'; renderLearnTab(body); return; }
-  const step = mod.openingStep(lesson, openingState);
-  const lastFrom = step.lastMove?.uci.slice(0, 2);
-  const lastTo = step.lastMove?.uci.slice(2, 4);
-  const listHtml = (title: string, items: string[]): string => `
-    <div class="academy-card"><h3>${esc(title)}</h3>
-      ${items.map((x) => `<p dir="auto">• ${esc(x)}</p>`).join('')}
-    </div>`;
-  body.innerHTML = `
-  <div class="academy">
-    <div class="academy-actions">
-      <button class="btn small" id="learn-back">${esc(L('backToLearn'))}</button>
-    </div>
-    <div class="opening-card">
-      <h3 class="opening-name"><span dir="auto">${esc(settings.lang === 'ar' ? lesson.nameAr : lesson.nameEn)}</span>
-        <span class="opening-meta" dir="ltr">${esc(lesson.eco)}</span></h3>
-      <p dir="auto">${esc(settings.lang === 'ar' ? lesson.ideaAr : lesson.ideaEn)}</p>
-      <div class="opening-meta">
-        <span>${fmtNum(step.ply)}/${fmtNum(lesson.moves.length)}</span>
-        <span>${fmtNum(mod.openingProgressPercent(lesson, openingState))}%</span>
-      </div>
-      ${miniBoardHtml(step.fen, 'w', { lastFrom, lastTo })}
-      <div class="puzzle-status" role="status" dir="auto">
-        ${step.complete
-          ? esc(L('lessonComplete'))
-          : step.lastMove
-            ? `<span dir="ltr">${esc(step.lastMove.san)}</span> — ${esc(step.lastMove.noteAr)}`
-            : esc(settings.lang === 'ar' ? lesson.ideaAr : lesson.ideaEn)}
-      </div>
-      <div class="opening-moves" dir="ltr">${lesson.moves.map((m, i) =>
-        `<span class="${i < step.ply ? 'cur' : ''}">${i % 2 === 0 ? `${i / 2 + 1}. ` : ''}${esc(m.san)}</span>`).join(' ')}</div>
-      <div class="puzzle-actions">
-        <button class="btn" id="opening-prev" ${step.ply === 0 ? 'disabled' : ''}>${esc(L('prevMove'))}</button>
-        <button class="btn primary" id="opening-next" ${step.complete ? 'disabled' : ''}>
-          ${esc(L('nextMove'))}${step.nextMoveSan ? ` <span dir="ltr">${esc(step.nextMoveSan)}</span>` : ''}
-        </button>
-      </div>
-    </div>
-    <div class="academy-grid">
-      ${listHtml(L('plansWhite'), lesson.plansWhiteAr)}
-      ${listHtml(L('plansBlack'), lesson.plansBlackAr)}
-      ${listHtml(L('commonMistakes'), lesson.commonMistakesAr)}
-    </div>
-    <div class="opening-detail">
-      <h3>${esc(L('recap'))}</h3>
-      <p dir="auto">${esc(lesson.recapAr)}</p>
-    </div>
-  </div>`;
-  body.querySelector('#learn-back')?.addEventListener('click', () => {
-    learnView = 'home';
-    renderTab();
-  });
-  body.querySelector('#opening-prev')?.addEventListener('click', () => {
-    if (openingLesson && openingState) {
-      openingState = mod.openingPrev(openingLesson, openingState);
-      renderTab();
-    }
-  });
-  body.querySelector('#opening-next')?.addEventListener('click', () => {
-    if (openingLesson && openingState) {
-      openingState = mod.openingNext(openingLesson, openingState);
-      playSound('move');
-      renderTab();
-    }
-  });
-}
-
-function renderLearnTab(body: HTMLElement): void {
-  const mod = academyMod;
-  if (!mod) {
-    body.innerHTML = `<div class="academy"><div class="note" role="status">
-      ${esc(academyError ? L('academyError') : L('academyLoading'))}
-      ${academyError ? `<button class="btn small" id="academy-retry">${esc(L('onlineRefresh'))}</button>` : ''}
-    </div></div>`;
-    body.querySelector('#academy-retry')?.addEventListener('click', () => {
-      academyError = false;
-      void loadAcademy();
-      renderTab();
-    });
-    void loadAcademy();
-    return;
-  }
-  if (learnView === 'puzzle' && puzzleSession) { renderPuzzleView(mod, body); return; }
-  if (learnView === 'opening' && openingLesson) { renderOpeningView(mod, body); return; }
-
-  const progress = academyProgress ?? mod.emptyProgress();
-  const band = learnBand ?? mod.ratingBand(myOverallRating());
-  const daily = dailyPuzzle(mod);
-  const themes = mod.academyThemes();
-  body.innerHTML = `
-  <div class="academy">
-    <div class="academy-head">
-      <h2>${esc(L('learn'))}</h2>
-      <p>${esc(L('learnNote'))}</p>
-    </div>
-    <div class="academy-card">
-      <h3>${esc(L('academyProgress'))}</h3>
-      <div class="home-stats">
-        <div><strong>${fmtNum(progress.attempted)}</strong><span>${esc(L('attempted'))}</span></div>
-        <div><strong>${fmtNum(progress.solved)}</strong><span>${esc(L('solvedCount'))}</span></div>
-        <div><strong>${fmtNum(mod.accuracyPercent(progress))}%</strong><span>${esc(L('accuracy'))}</span></div>
-        <div><strong>${fmtNum(academySolvedIds.size)}</strong><span>${esc(L('puzzles'))}</span></div>
-      </div>
-    </div>
-    ${daily ? `
-    <div class="puzzle-card">
-      <h3>${esc(L('dailyPuzzle'))}</h3>
-      <p>${esc(L('dailyPuzzleDesc'))}</p>
-      <div class="puzzle-meta">
-        <span>${esc(L('puzzleRating'))}: ${fmtNum(daily.rating)}</span>
-        <span>${esc(themeLabel(mod, mod.primaryTheme(daily)))}</span>
-        ${academySolvedIds.has(daily.id) ? `<span>✓ ${esc(L('solvedCount'))}</span>` : ''}
-      </div>
-      <div class="academy-actions">
-        <button class="btn primary" id="daily-puzzle">${esc(L('startPuzzle'))}</button>
-      </div>
-    </div>` : ''}
-    <div class="academy-card">
-      <h3>${esc(L('puzzles'))}</h3>
-      <div class="field"><label for="learn-band">${esc(L('puzzleBand'))}</label>
-        <select id="learn-band">
-          ${mod.RATING_BANDS.map((b) =>
-            `<option value="${b}" ${b === band ? 'selected' : ''}>${esc(bandLabel(mod, b))}</option>`).join('')}
-        </select>
-      </div>
-      <div class="field"><label for="learn-theme">${esc(L('puzzleTheme'))}</label>
-        <select id="learn-theme">
-          <option value="all" ${learnTheme === 'all' ? 'selected' : ''}>${esc(L('puzzleThemeAll'))}</option>
-          ${themes.map(({ theme, count }) =>
-            `<option value="${esc(theme)}" ${theme === learnTheme ? 'selected' : ''}>${esc(themeLabel(mod, theme))} (${fmtNum(count)})</option>`).join('')}
-        </select>
-      </div>
-      <div class="academy-actions">
-        <button class="btn primary" id="learn-start-puzzle">${esc(L('startPuzzle'))}</button>
-      </div>
-    </div>
-    <div class="academy-head"><h3>${esc(L('openings'))}</h3></div>
-    <div class="opening-list">
-      ${mod.OPENING_LESSONS.map((lesson) => `
-      <button class="opening-item" data-opening="${esc(lesson.id)}">
-        <span class="opening-name" dir="auto">${esc(settings.lang === 'ar' ? lesson.nameAr : lesson.nameEn)}</span>
-        <span class="opening-meta" dir="ltr">${esc(lesson.eco)} · ${lesson.moves.length}</span>
-      </button>`).join('')}
-    </div>
-  </div>`;
-
-  body.querySelector('#daily-puzzle')?.addEventListener('click', () => {
-    if (daily) startPuzzle(mod, daily);
-  });
-  body.querySelector<HTMLSelectElement>('#learn-band')?.addEventListener('change', (e) => {
-    learnBand = (e.target as HTMLSelectElement).value;
-  });
-  body.querySelector<HTMLSelectElement>('#learn-theme')?.addEventListener('change', (e) => {
-    learnTheme = (e.target as HTMLSelectElement).value;
-  });
-  body.querySelector('#learn-start-puzzle')?.addEventListener('click', () => {
-    const chosenBand = (body.querySelector<HTMLSelectElement>('#learn-band')?.value ?? band) as PuzzleT['band'];
-    learnBand = chosenBand;
-    let pool = mod.puzzlesByBand(chosenBand)
-      .filter((p) => learnTheme === 'all' || p.themes.includes(learnTheme));
-    let next = pickPuzzle(mod, pool);
-    if (!next) {
-      pool = learnTheme === 'all' ? [...mod.ACADEMY_PUZZLES] : mod.puzzlesByTheme(learnTheme);
-      next = pickPuzzle(mod, pool);
-    }
-    if (next) startPuzzle(mod, next);
-  });
-  body.querySelectorAll<HTMLButtonElement>('[data-opening]').forEach((b) => {
-    b.addEventListener('click', () => {
-      const lesson = mod.getOpeningById(b.dataset.opening ?? '');
-      if (!lesson) return;
-      openingLesson = lesson;
-      openingState = mod.createOpeningState(lesson);
-      learnView = 'opening';
-      renderTab();
-    });
-  });
-}
-
-function tableStatusLabel(status: TableStatus): string {
-  switch (status) {
-    case 'joinable': return L('tableStatusJoinable');
-    case 'spectatable': return L('tableStatusSpectatable');
-    case 'full': return L('onlineFull');
-    case 'playing': return L('playingNow');
-    case 'finished': return L('onlineFinished');
-    default: return L('tableStatusWaiting');
-  }
-}
-
-/** Create-table modal: TC preset, rated/casual, visibility, seat. */
-function openCreateTableModal(): void {
-  document.querySelector('.create-modal-back')?.remove();
-  const form = { ...tableForm };
-  const back = document.createElement('div');
-  back.className = 'modal-back create-modal-back';
-  document.body.appendChild(back);
-  const close = (): void => back.remove();
-  const render = (error = ''): void => {
-    const preset = TC_PRESETS[form.tcIndex];
-    back.innerHTML = `
-    <div class="create-modal" role="dialog" aria-modal="true" aria-label="${esc(L('createTableTitle'))}">
-      <h2>${esc(L('createTableTitle'))}</h2>
-      <form class="create-form" id="create-table-form">
-        <label for="create-tc">${esc(L('timeControl'))}
-          <select id="create-tc">
-            ${TC_PRESETS.map((tc, i) =>
-              `<option value="${i}" ${i === form.tcIndex ? 'selected' : ''}>${esc(tcLabel(tc))}${tc.increment ? ` (${tc.increment} ${esc(L('increment'))})` : ''}</option>`).join('')}
-          </select>
-        </label>
-        <div class="field"><label>${esc(L('onlineRated'))} / ${esc(L('onlineCasual'))}</label>
-          ${segButtons('create-rated', [
-            { value: 'rated', label: L('onlineRated') },
-            { value: 'casual', label: L('onlineCasual') },
-          ], form.rated ? 'rated' : 'casual')}
-          <p class="field-note">${esc(preset.minutes === null ? L('createErrRatedUntimed') : L('onlineRatedNote'))}</p>
-        </div>
-        <div class="field"><label>${esc(L('onlineVisibility'))}</label>
-          ${segButtons('create-visibility', [
-            { value: 'public', label: L('onlinePublic') },
-            { value: 'private', label: L('onlinePrivate') },
-          ], form.visibility)}
-        </div>
-        <div class="field"><label>${esc(L('onlineColour'))}</label>
-          ${segButtons('create-seat', [
-            { value: 'white', label: L('white') },
-            { value: 'black', label: L('black') },
-            { value: 'random', label: L('random') },
-          ], form.seat)}
-        </div>
-        ${error ? `<p class="field-note" role="alert">${esc(error)}</p>` : ''}
-        <div class="create-actions row">
-          <button type="submit" class="btn primary" ${tablesUi.busy ? 'disabled' : ''}>${esc(L('onlineCreate'))}</button>
-          <button type="button" class="btn" data-create-cancel>${esc(L('cancel'))}</button>
-        </div>
-      </form>
-    </div>`;
-    back.querySelector<HTMLSelectElement>('#create-tc')?.addEventListener('change', (e) => {
-      form.tcIndex = Number((e.target as HTMLSelectElement).value);
-      if (TC_PRESETS[form.tcIndex].minutes === null) form.rated = false;
-      render();
-    });
-    back.querySelectorAll<HTMLButtonElement>('[data-seg]').forEach((b) => {
-      b.addEventListener('click', () => {
-        const value = b.dataset.value as string;
-        if (b.dataset.seg === 'create-rated') form.rated = value === 'rated';
-        else if (b.dataset.seg === 'create-visibility') form.visibility = value as 'public' | 'private';
-        else if (b.dataset.seg === 'create-seat') form.seat = value as SeatColor | 'random';
-        else return;
-        render();
-      });
-    });
-    back.querySelector('[data-create-cancel]')?.addEventListener('click', close);
-    back.querySelector<HTMLFormElement>('#create-table-form')?.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const tc = TC_PRESETS[form.tcIndex];
-      const validation = validateCreateTable({
-        initialMs: tc.minutes === null ? null : tc.minutes * 60_000,
-        incrementMs: tc.increment * 1000,
-        rated: form.rated,
-        visibility: form.visibility,
-        seat: form.seat,
-      });
-      if (!validation.ok) {
-        render(validation.errors.some((x) => x.code === 'rated_requires_timed')
-          ? L('createErrRatedUntimed')
-          : L('createErrGeneric'));
-        return;
-      }
-      Object.assign(tableForm, form);
-      close();
-      void createOnlineTable(validation.value);
-    });
-  };
-  back.addEventListener('click', (e) => { if (e.target === back) close(); });
-  render();
-}
-
 function renderTablesTab(body: HTMLElement): void {
+  const seatOccupied = (v: unknown): boolean => !!v;
   const seatName = (v: unknown): string => {
     if (v && typeof v === 'object' && 'name' in (v as Record<string, unknown>)) {
       return String((v as Record<string, unknown>).name);
     }
     return '';
   };
+  const stateBadge = (state: string): string => {
+    const st = state.toLowerCase();
+    if (st === 'playing') return `<span class="badge playing">${esc(L('playingNow'))}</span>`;
+    if (st === 'finished' || st === 'closed') return `<span class="badge">${esc(L('onlineFinished'))}</span>`;
+    return `<span class="badge">${esc(L('waiting'))}</span>`;
+  };
+
   const currentTableHtml = isOnline() && online ? `
     <article class="table-card current-table">
       <div class="tname">${esc(L('tables'))} · <span dir="ltr">${esc(online.code)}</span>
-        <span class="badge">${esc(tableStatusLabel(onlinePlaying() ? 'playing' : 'waiting'))}</span>
+        ${stateBadge(online.table?.state ?? 'waiting')}
         <span class="badge ${online.table?.rated ? 'rated' : ''}">${esc(online.table?.rated ? L('onlineRated') : L('onlineCasual'))}</span>
       </div>
       ${inviteBoxHtml(online.code)}
       <button class="btn small" id="btn-leave-table">${esc(L('onlineLeave'))}</button>
     </article>` : '';
+
   let listHtml = '';
   if (tablesUi.status === 'loading' || tablesUi.status === 'idle') {
     listHtml = `<div class="note" role="status">${esc(L('onlineLoading'))}</div>`;
@@ -4113,49 +3674,64 @@ function renderTablesTab(body: HTMLElement): void {
       <p>${esc(L('onlineOfflineNote'))}</p>
       <button class="btn primary small" id="btn-offline-bot">${esc(L('modeBot'))}</button>
     </div>`;
+  } else if (tablesUi.list.length === 0) {
+    listHtml = `<div class="note">${esc(L('onlineEmpty'))}</div>`;
   } else {
-    const recommended = recommendTables(tablesUi.list, myOverallRating(), {
-      excludeCodes: online ? [online.code] : [],
-    });
-    if (recommended.length === 0) {
-      listHtml = `<div class="note">${esc(L('onlineEmpty'))}</div>`;
-    } else {
-      listHtml = recommended.map(({ table: tb, status }) => {
-        const seatsLine = [
-          seatName(tb.seats?.white) || (tb.seats?.white ? '♔' : '♔ ·'),
-          seatName(tb.seats?.black) || (tb.seats?.black ? '♚' : '♚ ·'),
-        ].join('  ×  ');
-        return `
+    listHtml = tablesUi.list.map((tb) => {
+      const st = (tb.state ?? '').toLowerCase();
+      const whiteTaken = seatOccupied(tb.seats?.white);
+      const blackTaken = seatOccupied(tb.seats?.black);
+      const freeSeat = !whiteTaken || !blackTaken;
+      const canSit = st !== 'playing' && st !== 'finished' && st !== 'closed' && freeSeat;
+      const isMine = online?.code === tb.code;
+      const seatsLine = [
+        seatName(tb.seats?.white) || (whiteTaken ? '♔' : '♔ ·'),
+        seatName(tb.seats?.black) || (blackTaken ? '♚' : '♚ ·'),
+      ].join('  ×  ');
+      return `
       <article class="table-card">
-        <div class="tname table-host">${defaultAvatarHtml()}
+        <div class="tname">
           <span dir="auto">${esc(tb.host?.name ?? L('host'))}</span>${flagHtml(tb.host?.country ?? '', settings.lang)}
-          <span class="badge ${status.status === 'spectatable' || status.status === 'playing' ? 'playing' : ''}">${esc(tableStatusLabel(status.status))}</span>
+          ${stateBadge(tb.state ?? '')}
           <span class="badge ${tb.rated ? 'rated' : ''}">${esc(tb.rated ? L('onlineRated') : L('onlineCasual'))}</span>
         </div>
         <div class="meta">
-          <span>${esc(L('ratingOverall'))}: ${fmtNum(tb.host?.rating ?? 1500)}</span>
+          <span>${esc(L('eloLabel'))}: ${fmtNum(tb.host?.rating ?? 1500)}</span>
           <span dir="ltr">${esc(tcFromMs(tb.timeControl?.initialMs ?? 0, tb.timeControl?.incrementMs ?? 0))}</span>
-          <span class="table-seats" dir="auto">${esc(seatsLine)}</span>
+          <span dir="auto">${esc(seatsLine)}</span>
           <span>${fmtNum(tb.spectators ?? 0)} ${esc(L('spectators'))}</span>
           <span dir="ltr">${esc(tb.code)}</span>
         </div>
         <div class="table-actions">
-          ${status.canJoin
-            ? `<button class="btn primary small join-btn" data-join="${esc(tb.code)}">${esc(L('sitAndPlay'))}</button>`
-            : status.canSpectate
-              ? `<button class="btn primary small join-btn" data-spectate="${esc(tb.code)}">${esc(L('onlineSpectate'))}</button>`
-              : `<span class="badge">${esc(tableStatusLabel(status.status))}</span>`}
-          ${status.canJoin
-            ? `<button class="btn small" data-spectate="${esc(tb.code)}">${esc(L('onlineSpectate'))}</button>` : ''}
+          ${canSit
+            ? `<button class="btn primary small" data-join="${esc(tb.code)}" ${isMine ? 'disabled' : ''}>${esc(L('sitAndPlay'))}</button>`
+            : `<span class="badge">${esc(st === 'playing' ? L('playingNow') : L('onlineFull'))}</span>`}
+          <button class="btn small" data-spectate="${esc(tb.code)}" ${isMine ? 'disabled' : ''}>${esc(L('onlineSpectate'))}</button>
         </div>
       </article>`;
-      }).join('');
-    }
+    }).join('');
   }
+
   body.innerHTML = `
-    <div class="tables-lobby">
     ${currentTableHtml}
-    <button class="btn primary play-now" id="btn-create-table" ${tablesUi.busy ? 'disabled' : ''}>${esc(L('createTable'))}</button>
+    <div class="field"><label>${esc(L('timeControl'))}</label>
+      ${renderTimeControlPicker({
+        idPrefix: 'tables-tc-picker',
+        selectedIndex: tableForm.tcIndex,
+        lang: settings.lang,
+        label: L('timeControl'),
+      })}
+    </div>
+    <div class="field"><label>${esc(L('onlineRated'))} / ${esc(L('onlineCasual'))}</label>
+      ${isUntimedPresetIndex(tableForm.tcIndex)
+        ? `<div class="seg"><button type="button" disabled>${esc(L('onlineRated'))}</button><button type="button" class="active">${esc(L('onlineCasual'))}</button></div>`
+        : segButtons('online-rated', [
+          { value: 'rated', label: L('onlineRated') },
+          { value: 'casual', label: L('onlineCasual') },
+        ], tableForm.rated ? 'rated' : 'casual')}
+    </div>
+    <button class="btn primary play-now" id="btn-quickmatch" ${tablesUi.busy ? 'disabled' : ''}>${esc(L('onlinePlayNow'))}</button>
+    <button class="btn primary" id="btn-create-table" ${tablesUi.busy ? 'disabled' : ''}>${esc(L('createTable'))}</button>
     <div class="field"><label for="join-code">${esc(L('onlineJoinCode'))}</label>
       <div class="chat-row">
         <input type="text" id="join-code" dir="ltr" maxlength="32" autocomplete="off"
@@ -4164,12 +3740,13 @@ function renderTablesTab(body: HTMLElement): void {
       </div>
     </div>
     <div class="tables-head">
-      <h3>${esc(L('recommendedTables'))}</h3>
+      <h3>${esc(L('onlineOpenTables'))}</h3>
       <button class="btn small" id="btn-refresh-tables">${esc(L('onlineRefresh'))}</button>
     </div>
-    ${listHtml}
-    </div>`;
-  body.querySelector('#btn-create-table')?.addEventListener('click', () => openCreateTableModal());
+    ${listHtml}`;
+
+  body.querySelector('#btn-quickmatch')?.addEventListener('click', () => void quickOnlineMatch());
+  body.querySelector('#btn-create-table')?.addEventListener('click', () => void createOnlineTable());
   body.querySelector('#btn-refresh-tables')?.addEventListener('click', () => void fetchTables(true));
   body.querySelector('#btn-leave-table')?.addEventListener('click', () => leaveOnlineTable(true));
   body.querySelector('#btn-offline-bot')?.addEventListener('click', () => {
@@ -4177,6 +3754,24 @@ function renderTablesTab(body: HTMLElement): void {
     saveSettings();
     startGame();
     showGame();
+  });
+  bindTimeControlPicker(body, 'tables-tc-picker', (idx) => {
+    tableForm.tcIndex = idx;
+    settings.tcIndex = idx;
+    if (isUntimedPresetIndex(idx)) tableForm.rated = false;
+    saveSettings();
+    renderTab();
+  });
+  body.querySelectorAll<HTMLButtonElement>('[data-seg]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const name = b.dataset.seg;
+      const value = b.dataset.value as string;
+      if (name === 'online-rated' && !isUntimedPresetIndex(tableForm.tcIndex)) tableForm.rated = value === 'rated';
+      else if (name === 'online-visibility') tableForm.visibility = value as 'public' | 'private';
+      else if (name === 'online-seat') tableForm.seat = value as SeatColor | 'random';
+      else return;
+      renderTab();
+    });
   });
   const codeInput = body.querySelector<HTMLInputElement>('#join-code');
   codeInput?.addEventListener('input', () => { joinCodeDraft = codeInput.value; });
@@ -4206,6 +3801,7 @@ function renderTablesTab(body: HTMLElement): void {
       } else if (el.dataset.banner === 'share') void shareInviteCode(online.code);
     });
   });
+
   // Real list only — fetched on entering the tab, never faked.
   void fetchTables();
 }
@@ -4233,209 +3829,31 @@ function enterTransition(): void {
   void target.offsetWidth; // restart the animation cleanly
   target.classList.add('view-enter');
 }
-/* ---- navigation (history stack) + install prompt ----
-   navigation.ts owns the browser-history bookkeeping; applyView() is
-   the only place that switches the visible view, and it never pushes.
-   goTab/showGame push an entry and onNavigate applies it, so Back
-   walks chat -> game -> previous section instead of leaving the app.
-   Note: navigation.ts NavView has no 'learn' yet (owned elsewhere);
-   the learn entry is cast through — it works in-stack and in the URL
-   (?tab=learn), only a popstate landing exactly on learn degrades to
-   the previous section until 'learn' is added to NavView. */
-let nav: NavigationStack | null = null;
-let allowLeaveOnce = false;
-let leaveModalOpen = false;
-
-function entryForTab(tab: Tab): NavEntry {
-  const view = tab as NavEntry['view'];
-  return tab === 'game' || tab === 'chat'
-    ? { view, tableCode: online?.code ?? null }
-    : { view, tableCode: null };
-}
-
-function leaveContext() {
-  return {
-    gameActive: isOnline() ? onlinePlaying() : game.history().length > 0,
-    gameOver,
-    isSeated: isOnline() ? mySeatColor() !== null : true,
-    isOnline: isOnline(),
-    movesPlayed: game.history().length,
-  };
-}
-
-function needsLeaveConfirm(target: Tab): boolean {
-  if (activeTab !== 'game' && activeTab !== 'chat') return false;
-  return shouldConfirmLeaveGame(entryForTab(activeTab), entryForTab(target), leaveContext()).confirm;
-}
-
-/** Actually abandon the current game (online table left properly). */
-function abandonCurrentGame(): void {
-  if (isOnline() && online) leaveOnlineTable(true);
-}
-
-function applyView(tab: Tab): void {
-  if (tab === 'game') {
-    sectionScroll.set(activeTab, window.scrollY);
-    activeTab = 'game';
-    syncView();
-    setZen(settings.focus);
-    window.scrollTo({ top: 0 });
-    enterTransition();
-    return;
-  }
-  if (tab === activeTab && tab !== 'chat') { renderTab(); return; }
-  sectionScroll.set(activeTab, window.scrollY);
-  activeTab = tab;
-  setZen(false);
-  syncView();
-  renderTab();
-  enterTransition();
-  const restore = tab === 'chat' ? 0 : (sectionScroll.get(tab) ?? 0);
-  window.requestAnimationFrame(() => window.scrollTo({ top: restore }));
-  if (tab === 'chat') {
-    window.setTimeout(() => document.querySelector<HTMLInputElement>('#chat-input')?.focus(), 60);
-  }
-}
-
-function navigateTo(tab: Tab): void {
-  if (tab === activeTab && tab !== 'chat') return;
-  if (needsLeaveConfirm(tab)) {
-    if (leaveModalOpen) return;
-    leaveModalOpen = true;
-    void confirmModal(L('leaveGameConfirm'), L('leaveGame'), L('stayInGame')).then((ok) => {
-      leaveModalOpen = false;
-      if (!ok) return;
-      abandonCurrentGame();
-      navigateTo(tab);
-    });
-    return;
-  }
-  if (!nav) { applyView(tab); return; }
-  const pushed = nav.push(entryForTab(tab));
-  if (!pushed) applyView(tab); // duplicate entry: still show the view
-}
-
 function showGame(): void {
-  navigateTo('game');
+  sectionScroll.set(activeTab, window.scrollY);
+  activeTab = 'game';
+  syncView();
+  setZen(settings.focus);
+  window.scrollTo({ top: 0 });
+  enterTransition();
 }
 /** Legacy name kept for call sites: returning to the board. */
 function closeSheet(): void { showGame(); }
 
 function goTab(tab: Tab): void {
-  navigateTo(tab);
-}
-
-/**
- * Sync veto for Back/popstate (navigation.ts confirmLeave): returning
- * false consumes the Back and stays; we open the confirm modal and,
- * on yes, set the allow flag and go Back again for real.
- */
-function confirmLeaveNav(from: NavEntry, to: NavEntry): boolean {
-  if (allowLeaveOnce) { allowLeaveOnce = false; return true; }
-  const decision = shouldConfirmLeaveGame(from, to, leaveContext());
-  if (!decision.confirm) return true;
-  if (!leaveModalOpen) {
-    leaveModalOpen = true;
-    void confirmModal(L('leaveGameConfirm'), L('leaveGame'), L('stayInGame')).then((ok) => {
-      leaveModalOpen = false;
-      if (!ok || !nav) return;
-      abandonCurrentGame();
-      allowLeaveOnce = true;
-      if (!nav.back()) {
-        // No stack entry behind us (e.g. vetoed popstate re-push was
-        // consumed): fall back to applying the target section directly.
-        allowLeaveOnce = false;
-        applyView(to.view as Tab);
-      }
-    });
-  }
-  return false;
-}
-
-function initNavigation(): void {
-  if (nav) return;
-  let tableCode: string | null = null;
-  try {
-    tableCode = new URLSearchParams(window.location.search).get('table');
-  } catch { /* ignore */ }
-  nav = createNavigation(window, {
-    initial: activeTab === 'game' || activeTab === 'chat'
-      ? { view: activeTab, tableCode }
-      : entryForTab(activeTab),
-    onNavigate: (entry) => {
-      const tab = entry.view as Tab;
-      if (tab === 'game' && entry.tableCode && online?.code !== entry.tableCode) {
-        // Back/forward to a table we are not seated at: rejoin it.
-        void joinOnlineTable(entry.tableCode, 'auto');
-        return;
-      }
-      applyView(tab);
-    },
-    confirmLeave: confirmLeaveNav,
-  });
-}
-
-/* ---- install (mobile/tablet only, dismissal persisted) ---- */
-const INSTALL_DISMISSED_KEY = 'keshat-install-dismissed-v1';
-let installManager: InstallManager | null = null;
-
-function installDismissedRecently(): boolean {
-  try {
-    const raw = localStorage.getItem(INSTALL_DISMISSED_KEY);
-    const at = raw ? Number(raw) : NaN;
-    return Number.isFinite(at) && Date.now() - at < 7 * 24 * 60 * 60 * 1000;
-  } catch { return false; }
-}
-function persistInstallDismissal(): void {
-  try { localStorage.setItem(INSTALL_DISMISSED_KEY, String(Date.now())); } catch { /* ignore */ }
-}
-function renderInstallButton(): void {
-  const btn = document.querySelector<HTMLButtonElement>('#install-btn');
-  if (!btn) return;
-  const show = !!installManager
-    && installManager.decision().show
-    && !installManager.isInstalled()
-    && !installDismissedRecently();
-  btn.hidden = !show;
-}
-function initInstall(): void {
-  if (installManager) { renderInstallButton(); return; }
-  installManager = createInstallManager(window, { onChange: () => renderInstallButton() });
-  renderInstallButton();
-}
-async function onInstallButton(): Promise<void> {
-  if (!installManager) return;
-  const decision = installManager.decision();
-  if (decision.kind === 'native-prompt') {
-    const result = await installManager.promptInstall();
-    if (result === 'dismissed') persistInstallDismissal();
-    renderInstallButton();
-    return;
-  }
-  if (decision.kind === 'ios-guide') {
-    const back = document.createElement('div');
-    back.className = 'modal-back';
-    back.innerHTML = `
-      <div class="modal" role="dialog" aria-modal="true" aria-label="${esc(L('installIosTitle'))}">
-        <h2>${esc(L('installIosTitle'))}</h2>
-        <p>${esc(L('installIosSteps'))}</p>
-        <div class="row">
-          <button class="btn primary" data-install-close>${esc(L('close'))}</button>
-          <button class="btn" data-install-later>${esc(L('installLater'))}</button>
-        </div>
-      </div>`;
-    document.body.appendChild(back);
-    const done = (dismiss: boolean): void => {
-      if (dismiss) {
-        installManager?.dismiss();
-        persistInstallDismissal();
-      }
-      back.remove();
-      renderInstallButton();
-    };
-    back.querySelector('[data-install-close]')?.addEventListener('click', () => done(false));
-    back.querySelector('[data-install-later]')?.addEventListener('click', () => done(true));
-    back.addEventListener('click', (e) => { if (e.target === back) done(true); });
+  if (tab === activeTab && tab !== 'chat') return;
+  sectionScroll.set(activeTab, window.scrollY);
+  activeTab = tab;
+  if (tab !== 'game') setZen(false);
+  syncView();
+  renderTab();
+  enterTransition();
+  // Restore where he left this section (home/play/tables/settings);
+  // game and chat always start clean at the top.
+  const restore = tab === 'game' || tab === 'chat' ? 0 : (sectionScroll.get(tab) ?? 0);
+  window.requestAnimationFrame(() => window.scrollTo({ top: restore }));
+  if (tab === 'chat') {
+    window.setTimeout(() => document.querySelector<HTMLInputElement>('#chat-input')?.focus(), 60);
   }
 }
 
@@ -4463,25 +3881,36 @@ function sendChat(text: string): void {
   if (!clean) return;
   if (isOnline() && online) {
     const msg = clean.slice(0, 500);
-    onlineChat.push({
-      from: 'me', name: displayName(), text: msg,
-      country: myCountry(), pending: true,
-    });
-    const log = document.querySelector<HTMLElement>('#chat-log[data-online="1"]');
-    if (log) {
-      log.insertAdjacentHTML('beforeend',
-        `<div class="msg me"><span class="from"><span dir="auto">${esc(displayName())}</span>${flagHtml(myCountry(), settings.lang)}</span>${esc(msg)}</div>`);
-      hydrateFlags(log);
-      log.scrollTop = log.scrollHeight;
+    const clientMsgId = `cm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const isOpen = !!online.conn?.isOpen;
+    const entry: ChatMsg = {
+      from: 'me',
+      name: displayName(),
+      text: msg,
+      country: profile?.country ?? '',
+      pending: isOpen,
+      failed: !isOpen,
+      errorNote: isOpen ? undefined : L('onlineReconnecting'),
+      clientMsgId,
+      senderId: online.myUserId ?? undefined,
+    };
+    onlineChat.push(entry);
+    const mineColor = mySeatColor();
+    if (mineColor && isOpen) showChatBubble(mineColor, msg);
+    rerenderOnlineChatLog();
+    if (isOpen) {
+      online.conn?.send('chat', { text: msg, clientMsgId }, clientMsgId);
     }
-    online.conn?.send('chat', { text: msg });
     return;
   }
   pushChat('me', displayName(), clean.slice(0, 300));
+  showChatBubble(humanColor, clean.slice(0, 300));
   if (gameMode === 'bot' && Math.random() < 0.65) {
     window.setTimeout(() => {
       const replies = list(settings.lang, 'botReplies');
-      pushChat('them', botDisplayName(), replies[Math.floor(Math.random() * replies.length)]);
+      const replyText = replies[Math.floor(Math.random() * replies.length)]!;
+      pushChat('them', botDisplayName(), replyText);
+      showChatBubble(humanColor === 'w' ? 'b' : 'w', replyText);
     }, 800 + Math.random() * 900);
   }
 }
@@ -4502,7 +3931,7 @@ function renderChatTab(body: HTMLElement): void {
       <div class="chat-log" id="chat-log" role="log" aria-live="polite" ${onlineMode ? 'data-online="1"' : ''}>
         ${msgs.length === 0
           ? `<div class="empty">${esc(L('onlineChatEmpty'))}</div>`
-          : msgs.map((m) => `<div class="msg ${m.from}"><span class="from"><span dir="auto">${esc(m.name)}</span>${flagHtml(m.country ?? '', settings.lang)}</span>${esc(m.text)}</div>`).join('')}
+          : msgs.map(renderChatMsgHtml).join('')}
       </div>
       <div class="phrases" aria-label="${esc(L('quickPhrases'))}">
         ${list(settings.lang, 'phrases').map((ph) => `<button class="btn" data-phrase="${esc(ph)}">${esc(ph)}</button>`).join('')}
@@ -4524,7 +3953,10 @@ function renderChatTab(body: HTMLElement): void {
     </div>`;
 
   const log = body.querySelector<HTMLElement>('#chat-log');
-  if (log) log.scrollTop = log.scrollHeight;
+  if (log) {
+    bindChatRetryButtons(log);
+    log.scrollTop = log.scrollHeight;
+  }
   const input = body.querySelector<HTMLInputElement>('#chat-input');
   input?.addEventListener('input', () => { chatDraft = input.value; });
   const dismissKeyboard = (): void => {
@@ -4618,27 +4050,23 @@ function stopMic(): void {
 function renderProfileTab(body: HTMLElement): void {
   const p = profile;
   if (!p) { body.innerHTML = '<div class="note">…</div>'; return; }
-  const ou0 = storedUser();
-  const totals = ou0 && typeof ou0.overallGames === 'number' && ou0.overallGames > 0
-    ? {
-      games: ou0.overallGames, wins: ou0.overallWins ?? 0,
-      draws: ou0.overallDraws ?? 0, losses: ou0.overallLosses ?? 0,
-    }
-    : {
-      games: p.overall.games, wins: p.overall.wins,
-      draws: p.overall.draws, losses: p.overall.losses,
-    };
-  const expLabel = p.experience
-    ? L(p.experience === 'beginner' ? 'expBeginner' : p.experience === 'intermediate' ? 'expIntermediate' : 'expAdvanced')
-    : '';
+  const cats = ['bullet', 'blitz', 'rapid', 'classical'] as const;
+  const totals = cats.reduce(
+    (acc, c) => ({
+      games: acc.games + p.ratings[c].games,
+      wins: acc.wins + p.ratings[c].wins,
+      losses: acc.losses + p.ratings[c].losses,
+      draws: acc.draws + p.ratings[c].draws,
+    }),
+    { games: 0, wins: 0, losses: 0, draws: 0 },
+  );
   const resultLabel = (r: GameResult): string =>
     r === 'win' ? L('resultWin') : r === 'loss' ? L('resultLoss') : L('resultDraw');
   body.innerHTML = `
     <div class="profile-head">
-      <div class="big-avatar" aria-hidden="true">${myAvatarHtml()}</div>
+      <div class="big-avatar" aria-hidden="true">${avatarHtml(p.avatar, 'w')}</div>
       <div>
-        <h2 dir="auto">${esc(displayName())} ${flagHtml(myCountry(), settings.lang)}</h2>
-        <div class="profile-meta">${esc(L('ratingOverall'))} ${fmtNum(myOverallRating())}${expLabel ? ` · ${esc(expLabel)}` : ''}</div>
+        <h2 dir="auto">${esc(displayName())} ${flagHtml(p.country, settings.lang)}</h2>
         <div class="profile-meta">${totals.games} ${esc(L('games'))} · ${totals.wins} ${esc(L('wins'))} · ${totals.draws} ${esc(L('draws'))} · ${totals.losses} ${esc(L('losses'))}</div>
       </div>
     </div>
@@ -4654,15 +4082,38 @@ function renderProfileTab(body: HTMLElement): void {
         <button class="btn primary" id="btn-save-name">${esc(L('save'))}</button>
       </div>
     </div>
-    <div class="field"><label>${esc(L('yourFlag'))} ${flagHtml(myCountry(), settings.lang)}</label>
-      <p class="field-note">${esc(L('flagAutoNote'))}</p>
-    </div>
-    <div class="online-rating-card">
-      <div class="or-meta">
-        <span class="or-label">${esc(L('ratingOverall'))}</span>
-        <span class="or-sub">${esc(ou0 ? L('serverBadge') : L('localBadge'))}${totals.games ? ` · ${fmtNum(totals.games)} ${esc(L('games'))} · ${totals.wins}/${totals.draws}/${totals.losses}` : ''}</span>
+    <div class="field"><label>${esc(L('avatar'))}</label>
+      <div class="avatar-choices">
+        ${AVATARS.map((a) => `<button class="${a === p.avatar ? 'active' : ''}" data-avatar="${esc(a)}" aria-label="${esc(pieceName(AVATAR_PIECE[a]))}">${avatarHtml(a, 'w')}</button>`).join('')}
       </div>
-      <span class="or-value">${fmtNum(myOverallRating())}</span>
+    </div>
+    <div class="field"><label for="flag-search">${esc(L('yourFlag'))} ${flagHtml(p.country, settings.lang)}</label>
+      <input type="text" id="flag-search" dir="auto" placeholder="${esc(L('flagSearch'))}" autocomplete="off">
+      <div class="flag-list" id="flag-list"></div>
+      <p class="field-note">${esc(L('flagNote'))}</p>
+    </div>
+    ${(() => {
+      const ou = storedUser();
+      const overallVal = typeof ou?.ratings.overall === 'number' ? ou.ratings.overall : 1500;
+      const gCount = typeof ou?.overallGames === 'number' ? ou.overallGames : 0;
+      return `<div class="online-rating-card">
+        <div class="or-meta">
+          <span class="or-label">${esc(L('onlineRatingLabel'))}</span>
+          <span class="or-sub">${esc(L('serverBadge'))}${gCount ? ` · ${fmtNum(gCount)} ${esc(L('games'))}` : ''}</span>
+        </div>
+        <span class="or-value">${fmtNum(overallVal)}</span>
+      </div>`;
+    })()}
+    <div>
+      <h3>${esc(L('categoryRatingsLabel'))} <span class="rating-tag">(${esc(L('localBadge'))})</span></h3>
+      <div class="rating-grid">
+        ${cats.map((c) => `
+          <div class="rating-card">
+            <div class="cat">${esc(L(c))}</div>
+            <div class="num">${fmtNum(p.ratings[c].rating)}</div>
+            <div class="wld">${p.ratings[c].games} ${esc(L('games'))} · ${p.ratings[c].wins}/${p.ratings[c].draws}/${p.ratings[c].losses}</div>
+          </div>`).join('')}
+      </div>
     </div>
     <div>
       <h3>${esc(L('history'))} <span class="rating-tag">(${esc(L('localBadge'))})</span></h3>
@@ -4723,13 +4174,55 @@ function renderProfileTab(body: HTMLElement): void {
     const input = body.querySelector<HTMLInputElement>('#name-input');
     void store.updateName(input?.value ?? '').then((updated) => {
       profile = updated;
-      syncProfileIfGuest(updated.name);
+      syncProfileIfGuest(updated.name, updated.country);
       toast(L('saved'));
       renderBars();
       renderTab();
     });
   });
+  const flagList = body.querySelector<HTMLElement>('#flag-list');
+  const renderFlagList = (query: string): void => {
+    if (!flagList) return;
+    const q = query.trim().toLowerCase();
+    const all = pickerCountries(settings.lang);
+    const shown = (q
+      ? all.filter((c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase() === q)
+      : all.slice(0, 22)
+    ).slice(0, 40);
+    flagList.innerHTML =
+      `<button class="flag-option ${p.country === '' ? 'active' : ''}" data-country="">${esc(L('flagNone'))}</button>`
+      + shown.map((c) =>
+        `<button class="flag-option ${c.code === p.country ? 'active' : ''}" data-country="${c.code}">${flagHtml(c.code, settings.lang)}<span>${esc(c.name)}</span></button>`).join('');
+    hydrateFlags(flagList);
+    flagList.querySelectorAll<HTMLButtonElement>('[data-country]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const code = b.dataset.country ?? '';
+        if (code !== '' && !isCountryCode(code)) return;
+        void store.updateCountry(code).then((updated) => {
+          profile = updated;
+          syncProfileIfGuest(updated.name, updated.country);
+          toast(L('saved'));
+          renderBars();
+          renderTab();
+        });
+      });
+    });
+  };
+  renderFlagList('');
+  body.querySelector<HTMLInputElement>('#flag-search')?.addEventListener('input', (e) => {
+    renderFlagList((e.target as HTMLInputElement).value);
+  });
+  body.querySelectorAll<HTMLButtonElement>('[data-avatar]').forEach((b) => {
+    b.addEventListener('click', () => {
+      void store.updateAvatar(b.dataset.avatar ?? '♞').then((updated) => {
+        profile = updated;
+        renderBars();
+        renderTab();
+      });
+    });
+  });
 }
+
 function renderTab(): void {
   const body = document.querySelector<HTMLElement>('#tab-body');
   if (!body) return;
@@ -4738,8 +4231,19 @@ function renderTab(): void {
   if (activeTab !== 'chat' && micStream) stopMic();
   if (activeTab === 'home') renderHomeTab(body);
   else if (activeTab === 'play') renderPlayTab(body);
-  else if (activeTab === 'learn') renderLearnTab(body);
-  else if (activeTab === 'tables') renderTablesTab(body);
+  else if (activeTab === 'learn') {
+    body.innerHTML = `<div class="note" role="status">${esc(settings.lang === 'ar' ? 'جارٍ تحميل الأكاديمية…' : 'Loading Academy…')}</div>`;
+    void import('./academy').then(({ mountAcademy }) => {
+      if (activeTab !== 'learn') return;
+      mountAcademy(body, {
+        lang: settings.lang,
+        pieceSet: settings.pieceSet,
+        boardStyle: settings.style,
+        coordinates: settings.coordinates,
+        onSound: (kind) => { if (settings.sound) playSound(kind); },
+      });
+    });
+  } else if (activeTab === 'tables') renderTablesTab(body);
   else if (activeTab === 'chat') renderChatTab(body);
   else if (activeTab === 'settings') renderSettingsTab(body);
   hydrateFlags(body);
@@ -4749,7 +4253,7 @@ function renderTab(): void {
 function seedQaHome(): void {
   if (!profile) return;
   profile.name = 'عبدالرحمن';
-  profile.overall = { rating: 1210, games: 42, wins: 24, losses: 15, draws: 3 };
+  profile.country = 'SA';
   profile.ratings.blitz = { rating: 1210, games: 42, wins: 24, losses: 15, draws: 3 };
   profile.history = [
     { date: new Date().toISOString(), opponent: 'Garik77776', result: 'win', timeControl: '1+1', category: 'bullet', moves: 25, ratingBefore: 1196, ratingAfter: 1210 },
@@ -4793,8 +4297,6 @@ async function init(): Promise<void> {
   profile = await store.getProfile();
   buildApp();
   startGame();
-  initNavigation();
-  initInstall();
 
   const isReturning = hasCompletedOnboarding()
     || Boolean(storedToken())

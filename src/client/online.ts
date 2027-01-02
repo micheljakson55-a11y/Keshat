@@ -108,7 +108,9 @@ export interface TableInfo {
   rated: boolean;
   visibility?: string;
   timeControl: OnlineTimeControl;
-  seats: { white: OnlinePlayer | null; black: OnlinePlayer | null };
+  seats: { white: OnlinePlayer | boolean | null; black: OnlinePlayer | boolean | null };
+  /** Authenticated caller's reserved seat returned by GET /api/tables/:code. */
+  yourSeat?: SeatColor | null;
   /** {white,black} booleans, an array of seats, or a seat — normalized by callers. */
   ready?: unknown;
   rematch?: unknown;
@@ -145,6 +147,8 @@ export interface OnlineGame {
 }
 
 export interface OnlineChatEntry {
+  msgId?: string;
+  clientMsgId?: string;
   from: { id: string; name: string; country: string };
   seat: Seat;
   text: string;
@@ -164,11 +168,13 @@ export class OnlineError extends Error {
   readonly kind: 'offline' | 'http';
   readonly status: number;
   readonly code: string;
-  constructor(kind: 'offline' | 'http', message: string, status = 0, code = '') {
+  readonly retryAfterMs: number;
+  constructor(kind: 'offline' | 'http', message: string, status = 0, code = '', retryAfterMs = 0) {
     super(message);
     this.kind = kind;
     this.status = status;
     this.code = code;
+    this.retryAfterMs = retryAfterMs;
   }
   get offline(): boolean {
     return this.kind === 'offline';
@@ -699,16 +705,21 @@ export class TableConnection {
     }
   }
 
-  private rawSend(type: string, data: Record<string, unknown>, id?: string): void {
+  private rawSend(type: string, data: Record<string, unknown>, id?: string): boolean {
     const frame = JSON.stringify(id ? { type, id, data } : { type, data });
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(frame);
-    } else if (type !== 'ping') {
+      return true;
+    }
+    // Never queue ephemeral/noisy frames (ping, voice_signal, chat) across disconnects;
+    // chat callers display an honest failed+retry state when offline.
+    if (type !== 'ping' && type !== 'voice_signal' && type !== 'chat' && this.queue.length < 25) {
       this.queue.push(frame);
     }
+    return false;
   }
 
-  /** Send a protocol message. Returns the client id (for move acks). */
+  /** Send a protocol message. Returns the client id (for move/chat acks). */
   send(type: string, data: Record<string, unknown> = {}, id?: string): string {
     const clientId = id ?? nextClientId(type);
     this.rawSend(type, data, clientId);

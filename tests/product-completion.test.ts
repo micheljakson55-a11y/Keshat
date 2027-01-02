@@ -18,7 +18,9 @@ import { inviteShareText } from '../src/client/online';
 
 const req = createRequire(import.meta.url);
 const fs = req('node:fs') as { readFileSync: (p: string, enc: string) => string };
-const path = req('node:path') as { resolve: (...parts: string[]) => string };
+const path = req('node:path') as { resolve: (...parts: string[]) => string; dirname: (p: string) => string };
+const { fileURLToPath } = req('node:url') as { fileURLToPath: (u: string) => string };
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function makeD1FromSqlite(): D1Database {
   const { DatabaseSync } = req('node:sqlite') as {
@@ -33,8 +35,7 @@ function makeD1FromSqlite(): D1Database {
   };
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys = ON;');
-  const schemaPath = new URL('../db/schema.sql', import.meta.url).pathname;
-  const schema = fs.readFileSync(schemaPath, 'utf8');
+  const schema = fs.readFileSync(path.resolve(ROOT_DIR, 'db/schema.sql'), 'utf8');
   db.exec(schema);
 
   const makeStmt = (sql: string, params: unknown[] = []): D1PreparedStatement => ({
@@ -73,9 +74,9 @@ function makeFakeEnv(): WorkerEnv {
 }
 
 function b64url(bytes: Uint8Array): string {
-  let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
-  const b64 = btoa(bin);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]!);
+  const b64 = btoa(binary);
   return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 

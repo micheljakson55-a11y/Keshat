@@ -1,0 +1,2189 @@
+# KESHAT — COMPLETE PRODUCT AUDIT, UX TRANSFORMATION & FUNCTIONAL ENGINEERING
+
+## Project identity
+
+You are working on **Keshat (كشات)**, an Arabic-first social chess platform and Progressive Web App.
+
+**Project links**
+- Production website: https://keshat.pages.dev/
+- GitHub repository: https://github.com/micheljakson55-a11y/Keshat
+
+Keshat is designed around the idea of a modern Arabic chess majlis: players should feel that they are sitting together, playing chess, communicating, learning, and interacting.
+
+This is not merely a chessboard with a few additional features.
+
+It is a social chess product whose interface, gameplay, learning experience, communication, and overall usability must feel like one coherent, professionally designed platform.
+
+Your task is to perform a **complete product audit and substantial implementation-level improvement of the entire application**.
+
+Do not limit your work to the features explicitly listed below. Inspect the whole product, discover additional problems, and fix justified deficiencies.
+
+The target quality is comparable to leading chess platforms, particularly Chess.com in terms of interaction quality, clarity, instructional feedback, and product refinement, while maintaining Keshat's own identity.
+
+**Do not produce a superficial redesign. Do not simply change CSS colors, add rounded cards, or replace one set of labels with another. Rebuild weak interactions into genuinely polished product components.**
+
+---
+
+# PART A — IMPORTANT PROJECT CONTEXT
+
+## 1. Existing product decisions must be respected
+
+Before changing anything, understand the existing product and its established decisions.
+
+Keshat already has an extensive implementation. This is an evolution and quality-improvement project, not an invitation to rebuild everything from scratch.
+
+Preserve established functionality unless there is a demonstrable reason to change it.
+
+### Product structure
+
+The main navigation consists of:
+
+1. الرئيسية — Home
+2. العب — Play
+3. التعلّم — Learn / Academy
+4. الطاولات — Tables
+5. الإعدادات — Settings
+
+Each section has a distinct purpose.
+
+**Home**
+- Player identity.
+- Profile information.
+- Rating.
+- Previous games.
+- Statistics.
+- Progress.
+
+Do not turn Home into a duplicate Play screen.
+
+**Play**
+- Instant play.
+- Quickmatch.
+- Play against the built-in bot.
+- Local two-player games.
+- Playing with a friend.
+
+**Learn**
+- Interactive chess puzzles.
+- Opening lessons.
+- Learning progress.
+- Difficulty and theme selection.
+
+**Tables**
+- Public and private tables.
+- Discovering available games.
+- Creating a table.
+- Joining and spectating.
+- Inviting friends.
+- Quickmatch and table information.
+
+**Settings**
+- Language.
+- Theme.
+- Board style.
+- Piece set.
+- Sound.
+- Other existing preferences.
+
+Preserve the navigation architecture unless the audit identifies a substantial usability problem.
+
+## 2. Guest and account experience
+
+Guests are full players.
+
+Do not introduce mandatory registration or require an account to access ordinary chess gameplay, learning, or existing guest functionality.
+
+Preserve the onboarding model:
+
+- Player name.
+- Self-selected playing experience.
+
+Experience levels and initial rating seeds:
+
+- Beginner: 100.
+- Intermediate: 600.
+- Advanced: 1200.
+
+No examination or placement test is required to enter the application.
+
+The starting rating is provisional and must adapt through actual rated games using the existing Glicko-2 rating system.
+
+Google sign-in remains optional. Its purpose is to preserve and transfer the guest's identity, progress, rating, history, and settings.
+
+Claiming a guest account must not reset or discard its existing progress.
+
+Do not modify existing account ratings or re-seed established accounts.
+
+## 3. Unified rating
+
+The primary rating is one unified overall rating.
+
+Every rated game updates the same overall rating regardless of whether the time control is bullet, blitz, rapid, or another supported category.
+
+Older category-specific rating data can remain for compatibility or secondary historical details, but must not become separate primary ratings.
+
+Preserve rating history and existing records.
+
+## 4. Country and avatar identity
+
+Country flags are derived automatically from Cloudflare's trusted request country information where available.
+
+Do not introduce a manual country-selection mechanism.
+
+Do not trust client-supplied country values for identity.
+
+Guest players use the unified Keshat default avatar.
+
+Registered Google users may use their available Google profile image.
+
+The player identity displayed in game screens, table cards, presence events, and voice controls must remain consistent.
+
+## 5. Pre-launch status
+
+Keshat has not yet had its official public launch.
+
+Preserve existing online functionality and architecture, but distinguish between:
+
+- Implemented features.
+- Verified features.
+- Features available in production.
+- Features implemented but awaiting deployment.
+- Features that should remain inactive until launch readiness.
+
+Do not remove online features simply because public launch has not happened.
+
+However, do not prematurely activate new public-facing services, expose unfinished functionality, or change production launch settings without explicit authorization.
+
+Use safe test accounts, local environments, or staging environments wherever possible.
+
+## 6. Architecture and budget
+
+The current project uses:
+
+- Vanilla TypeScript.
+- Vite.
+- chess.js.
+- Cloudflare Workers.
+- Cloudflare Durable Objects.
+- Cloudflare D1.
+- WebSockets.
+- WebRTC peer-to-peer voice.
+- A PWA client.
+- Local and server-side persistence.
+
+Respect this architecture.
+
+The project is designed to operate within free or low-cost infrastructure.
+
+Do not introduce mandatory paid APIs, subscriptions, external engines, media servers, or services simply to improve the appearance of the product.
+
+Preserve free-tier compatibility wherever practical.
+
+Optional infrastructure such as TURN may be supported through secure configuration, but it must not become a mandatory dependency without a clear technical and financial justification.
+
+---
+
+# PART B — REPOSITORY AND DEPLOYMENT VERIFICATION
+
+## 7. Inspect the actual latest repository state first
+
+At the time this specification was prepared, the last verified GitHub commit was:
+
+`44a580b5e72a76abbd6f68c9b623280646c5221f`
+
+Its message:
+
+`Keshat evolution: brand, unified Elo, guest experience, tables lobby, academy`
+
+Verify the actual current HEAD before beginning.
+
+Do not blindly assume this commit is still current.
+
+Inspect at minimum:
+
+- `README.md`
+- `REVIEW.md`
+- `package.json`
+- `docs/architecture.md`
+- `docs/protocol.md`
+- `docs/DEPLOY.md`
+- `docs/LICENSES.md`
+- `db/schema.sql`
+- `src/client/main.ts`
+- `src/client/styles.css`
+- `src/client/academy.ts`
+- `src/client/academy-data.ts`
+- `src/client/pieces.ts`
+- `src/client/voice.ts`
+- `src/client/online.ts`
+- `src/worker/index.ts`
+- `src/worker/table-core.ts`
+- `src/worker/store.ts`
+- `src/shared/`
+- `tests/`
+- `public/`
+- PWA manifest and service worker.
+
+Search for related modules and dependencies rather than assuming these are the only relevant files.
+
+### Important known version distinction
+
+The repository documentation states that the January 2, 2027 evolution update was implemented and locally verified but had not yet been published to the production website.
+
+It includes:
+
+- Academy with 240 real Lichess CC0 puzzles.
+- Four rating bands.
+- Daily puzzle.
+- Twelve opening lessons.
+- Guest experience selection.
+- Unified overall rating.
+- Automatic country identification.
+- Player avatar propagation.
+- Service worker version `keshat-v16`.
+
+The documented local baseline was:
+
+- 318/318 tests passing.
+- TypeScript typecheck passing.
+- Production build passing.
+- Headless Chromium visual QA at 412px.
+- Additional 320px home-screen QA.
+- No horizontal overflow in those recorded checks.
+
+**Treat these as historical baseline claims, not proof that the current version still passes. Re-run the checks.**
+
+### Production vs. repository
+
+Inspect the current live site and the current repository separately.
+
+Do not assume they are identical.
+
+Identify exactly which improvements exist in GitHub but are not deployed.
+
+Do not accidentally discard the unpublished Academy or other newer changes while working against an older production snapshot.
+
+### Deployment-sensitive requirements
+
+The evolution update documents an additive D1 migration for the `experience` column.
+
+Before deploying:
+
+- Inspect the actual D1 schema.
+- Confirm whether the migration has already been applied.
+- Apply it only if genuinely required.
+- Do not run an `ALTER TABLE` twice.
+- Preserve every existing account, rating, game, and historical record.
+
+The project also contains binary PWA assets, including:
+
+- `public/icons/icon-*.png`
+- `public/icons/logo-identity.png`
+
+Ensure the actual binary assets are present in the final repository and deployment.
+
+A text-only code update is not sufficient if required image assets are omitted.
+
+Do not claim a production deployment succeeded unless it was actually verified.
+
+Do not expose or request Cloudflare secrets in source code or chat.
+
+---
+
+# PART C — COMPLETE PRODUCT AUDIT
+
+## 8. Audit every screen, not only the visible homepage
+
+Inspect the complete application.
+
+Visit and examine every available screen, route, modal, menu, selection interface, player state, and interaction.
+
+This includes:
+
+- Home.
+- Play.
+- Bot setup.
+- Local game.
+- Online game.
+- Table lobby.
+- Create Table modal.
+- Joining a table.
+- Spectator view.
+- Invitations.
+- Chat.
+- Voice controls.
+- Game result screens.
+- Rematches.
+- Academy home.
+- Puzzle selection.
+- Active puzzles.
+- Puzzle completion.
+- Opening selection.
+- Opening lessons.
+- Settings.
+- Language switching.
+- Theme switching.
+- PWA installation and offline states.
+
+Do not assess the product from source code alone.
+
+Run the application in a browser or available preview environment and inspect the actual rendered interfaces.
+
+Test all meaningful actions.
+
+### Find and fix
+
+- Broken or misleading controls.
+- Duplicate elements.
+- Unnecessary repetition.
+- Confusing or inconsistent layouts.
+- Poorly designed selection controls.
+- Generic components that look unfinished.
+- Dead buttons.
+- Missing loading and error states.
+- Incorrect visual feedback.
+- Inconsistent spacing and typography.
+- Broken RTL.
+- Poor mobile layouts.
+- State synchronization problems.
+- Data loss.
+- Incorrect persistence.
+- Unhandled reconnection cases.
+- Performance problems.
+- Unnecessary code and obsolete implementations.
+
+Do not simply report these problems.
+
+Fix them.
+
+### Product judgment
+
+Think beyond the explicit checklist.
+
+For every screen, assess:
+
+- Is the information hierarchy correct?
+- Does the user understand what to do?
+- Is an action unnecessarily complicated?
+- Does the control behave as the user expects?
+- Is the design visually coherent?
+- Is something repeated without purpose?
+- Is a useful state or interaction missing?
+- Is the interface unnecessarily crowded?
+- Is a feature decorative rather than functional?
+
+Remove genuinely redundant or meaningless UI elements where appropriate.
+
+However, do not remove useful functionality, historical data, or established product features merely to make the interface simpler.
+
+Keep a feature inventory with the status of each major feature: retain, improve, fix, or remove, including the reason.
+
+---
+
+# PART D — DESIGN SYSTEM AND VISUAL IDENTITY
+
+## 9. Reference images are authoritative
+
+I will attach three reference images.
+
+Use them as actual visual references, not vague inspiration.
+
+**Image 1: Official Keshat logo and brand identity.**
+
+Use the official logo accurately.
+
+The logo should be positioned elegantly beside the Keshat wordmark in the centered top header, maintaining its proportions and visual integrity.
+
+**Image 2: Official color palette.**
+
+Preserve the established warm and sophisticated visual direction:
+
+- Warm dark background.
+- Layered charcoal and brown surfaces.
+- Sage green.
+- Natural ivory.
+- Restrained copper and warm metallic accents.
+
+Maintain the existing dark and light themes, with dark as the default and the established warm-paper light theme.
+
+**Image 3: Chess-piece reference.**
+
+This is the most important visual reference for the chess pieces.
+
+Do not approximate it using ordinary chess SVGs or unrelated icon libraries.
+
+Examine the silhouettes and reproduce the reference's visual character as closely as possible.
+
+The existing hand-drawn pieces are not automatically approved merely because they were created for Keshat.
+
+The attached reference is the source of truth.
+
+If the supplied image is unavailable in your environment, do not invent a supposedly exact match. Complete the other work and clearly identify the missing visual dependency.
+
+## 10. Professional visual quality
+
+The interface must feel intentionally designed.
+
+Avoid:
+
+- Basic HTML-looking controls.
+- Plain text labels pretending to be selection components.
+- Generic Bootstrap-like cards.
+- Excessive rounded containers.
+- Repetitive borders.
+- Arbitrary gradients.
+- Excessive shadows.
+- Decorative elements without a purpose.
+- Inconsistent button sizes.
+- Poor spacing.
+- Random icon use.
+
+Use:
+
+- Strong visual hierarchy.
+- Thoughtful typography.
+- Consistent spacing.
+- Carefully layered surfaces.
+- Appropriate depth.
+- Refined interaction states.
+- Purposeful micro-animations.
+- Consistent iconography.
+- Excellent contrast.
+- Clear selected and active states.
+
+Use a shared design system instead of separate improvised styles across different screens.
+
+The visual quality of the Academy, game interface, tables, and settings should match the quality of the homepage.
+
+The board should remain the visual focal point during gameplay.
+
+---
+
+# PART E — PROFESSIONAL TIME-CONTROL SELECTION
+
+## 11. Replace primitive time selectors completely
+
+This is a high-priority redesign.
+
+The current project has ordinary native time-control selects in both Play and Create Table.
+
+The current options are useful, but their presentation is not professional enough.
+
+I do not want a simple dropdown with text such as `3+2`.
+
+I do not want ordinary buttons with labels.
+
+I want a genuinely designed interactive time-control component comparable in quality to leading chess platforms.
+
+### Required component
+
+Build one reusable `TimeControlPicker` or equivalent shared component.
+
+Use it consistently in:
+
+- Play.
+- Create Table.
+- Any other interface where time controls are selected.
+
+The component must be a true interactive control, not just a native select with decorative CSS.
+
+### Visual hierarchy
+
+Each time-control option should communicate its information visually.
+
+For example, a tile should distinguish:
+
+- Main starting time.
+- Increment.
+- Time-control type where applicable.
+- Selected state.
+
+Use meaningful typography, spacing, visual grouping, small purposeful graphical details, and appropriate surface depth.
+
+The main time value should have strong visual emphasis.
+
+The increment should have its own clear secondary treatment.
+
+A player should be able to understand the difference between `3+0`, `3+2`, `5+0`, and `5+3` immediately.
+
+Design the component as a premium selection experience.
+
+Do not make it a collection of simple chips.
+
+### Organization
+
+Organize the supported controls intelligently.
+
+Use category groupings only when they match the canonical backend time-control classification.
+
+Do not assign incorrect Bullet, Blitz, or Rapid labels merely for visual convenience.
+
+Supported existing presets:
+
+- 1+0
+- 3+0
+- 3+2
+- 5+0
+- 5+3
+- 10+0
+- 10+5
+- Untimed
+
+Do not remove or silently change these options.
+
+Do not introduce unsupported values unless the backend, validation, clocks, ratings, and tests are updated accordingly.
+
+### Interaction
+
+Implement:
+
+- Immediate selection feedback.
+- Distinct selected state.
+- Keyboard navigation.
+- Touch-friendly selection.
+- Proper focus states.
+- Responsive layout.
+- Correct state persistence.
+- Correct restoration when reopening a modal.
+- Consistency across Play and Create Table.
+
+Use a single source of truth for selected time-control values where appropriate.
+
+Changing the selection in one flow must not create inconsistent or unexpected behavior in another.
+
+When untimed is selected:
+
+- Disable rated play where the existing backend rules require it.
+- Show a clear reason.
+- Prevent invalid submission.
+- Do not leave a misleading rated state active.
+
+Do not change the backend semantics of existing time controls.
+
+---
+
+# PART F — PROFESSIONAL ACADEMY INTERFACE
+
+## 12. Redesign Academy selection and navigation
+
+The Academy must not look like a collection of primitive form fields.
+
+The current band and theme filters use ordinary selects. Opening lessons are also presented too simply.
+
+Replace these weak interaction patterns with polished learning components.
+
+### Difficulty selection
+
+Design an intentional difficulty selector.
+
+Each option should have:
+
+- A clear difficulty identity.
+- Strong typographic hierarchy.
+- A meaningful selected state.
+- Appropriate supporting information.
+- Visual consistency.
+- Responsive behavior.
+
+Use the existing four rating bands and canonical rating logic.
+
+Do not invent new rating boundaries.
+
+### Puzzle theme selection
+
+Create a polished way to choose themes.
+
+Show meaningful theme names and available puzzle counts where accurate.
+
+The interface should make it easy to understand and select what the player wants to practice.
+
+Avoid a plain dropdown and avoid a row of meaningless labels.
+
+A compact grid, carefully designed selection tiles, or another well-structured interactive surface may be used where appropriate.
+
+### Opening library
+
+Replace the basic opening list with attractive, informative lesson cards.
+
+A lesson card should communicate:
+
+- Opening name.
+- English name where appropriate.
+- ECO code.
+- Brief strategic identity.
+- Relevant difficulty information.
+- A small real board-position preview where useful.
+- Lesson progress or completion state where available.
+
+Do not use fake ratings, fake progress, or invented opening characteristics.
+
+The Academy should feel like an actual learning environment, not a settings page.
+
+---
+
+# PART G — PUZZLE EXPERIENCE
+
+## 13. Real chess interaction is mandatory
+
+The puzzles must be played directly on the chessboard.
+
+They must not feel like static diagrams with a few buttons around them.
+
+Preserve the genuine puzzle dataset and the actual move-validation logic.
+
+The existing collection contains 240 Lichess puzzles from the CC0 database, across four rating bands.
+
+Preserve its provenance and license information.
+
+Keep the architecture expandable so future licensed puzzle packs can be added without redesigning the entire Academy.
+
+Do not require a paid external API for puzzle playback.
+
+### Board interaction
+
+Implement and verify:
+
+- Tap-to-select.
+- Tap-to-move.
+- Drag-and-drop where reliable.
+- Legal move indicators.
+- Capture indicators.
+- Correct square highlighting.
+- Last-move highlighting.
+- Check indicators.
+- Promotion selection.
+- Proper board orientation.
+- Smooth piece movement where appropriate.
+- Touch support.
+- Keyboard accessibility where practical.
+
+The player must physically make the intended moves.
+
+Use the same canonical chessboard and piece renderer used by the main game.
+
+Do not create a separate inferior visual system for puzzles.
+
+## 14. Incorrect move behavior — strict requirement
+
+This requirement is non-negotiable.
+
+When the player makes an actual legal move that does not match the required puzzle solution:
+
+1. Mark the attempt as failed immediately.
+2. Do not let the player retry the same puzzle in the active attempt.
+3. Record the failed attempt exactly once.
+4. Show clear visual feedback identifying the mistake.
+5. Reveal the correct move.
+6. Reveal the remaining verified solution line where applicable.
+7. Show a meaningful Arabic explanation.
+8. Highlight the important squares.
+9. Display a directional arrow illustrating the correct idea.
+10. Briefly explain what the player should have noticed.
+11. Automatically continue to the next appropriate puzzle after the feedback has been visible long enough to understand.
+
+Provide an immediate manual Next action as well.
+
+Use a short but readable feedback window. A reasonable default is around 4–6 seconds, adjusted to the actual explanation length.
+
+Do not advance so quickly that the user cannot read the explanation.
+
+### Important validation distinction
+
+An illegal move or accidental interaction must not count as a wrong answer.
+
+Examples:
+
+- Tapping an empty square.
+- Selecting a piece but not making a move.
+- Tapping an illegal destination.
+- Cancelling a selection.
+- Selecting an incorrect promotion dialog option before committing a move.
+
+These are not failed puzzle attempts.
+
+Only a genuinely legal move that violates the required solution should trigger failure.
+
+### Failure state
+
+Implement a proper terminal failed state rather than merely displaying a red message.
+
+The state machine must prevent another move after failure until the next puzzle starts.
+
+Ensure that:
+
+- A failure is recorded once.
+- Duplicate UI events cannot record multiple failures.
+- Delayed timers cannot advance the wrong session.
+- Navigating away clears the relevant timers.
+- A new puzzle cannot be overwritten by an old timer.
+- Failed puzzles are not immediately repeated endlessly.
+
+Preserve accurate progress history.
+
+Where useful, provide a way to review previously failed puzzles later without automatically replaying the same one in the active sequence.
+
+## 15. Learn from mistakes
+
+The goal is not simply to tell the user that a move was wrong.
+
+The goal is to make the user understand why it was wrong.
+
+When revealing the solution, include:
+
+- The best move.
+- The relevant tactical or strategic motif.
+- The piece that matters.
+- The opponent's threat, where present.
+- The consequence of the correct move.
+- A short, natural Arabic explanation.
+
+Use the actual puzzle position, solution sequence, and source themes.
+
+Do not invent an engine evaluation, tactical certainty, or a line that is not present in the verified data.
+
+Generic theme descriptions alone are not sufficient for every puzzle.
+
+Where possible, create concise explanations for the curated set of puzzles based on their actual positions and verified solutions.
+
+## 16. Professional hint system
+
+Implement a genuine progressive hint system.
+
+Hints should help without revealing everything immediately.
+
+Use progressive stages:
+
+**Hint 1 — Strategic idea**
+- Identify the general theme or objective.
+
+**Hint 2 — Piece or area**
+- Indicate which piece or board region deserves attention.
+
+**Hint 3 — Direction**
+- Highlight the relevant source square and destination area.
+
+**Final hint**
+- Show the best move with a clear arrow.
+
+All hints must derive from the actual solution.
+
+Maintain clear visual distinction between hints, legal moves, incorrect attempts, and solution arrows.
+
+## 17. Directional arrows and instructional overlays
+
+Implement clean chessboard overlays.
+
+Include:
+
+- Directional arrows.
+- Source and destination square markers.
+- Legal move dots.
+- Capture indicators.
+- Last-move highlighting.
+- Check highlighting.
+- Correct-move feedback.
+- Incorrect-move feedback.
+- Hint visualization.
+
+The arrows should be positioned using actual square coordinates.
+
+Use clear vector rendering and arrowheads.
+
+The arrows must remain accurate when the board is flipped or resized.
+
+Do not allow them to obstruct important pieces.
+
+Do not rely solely on text to explain a move that can be demonstrated visually.
+
+## 18. Puzzle board mobile layout
+
+The current puzzle board may appear too small on phones.
+
+Fix the actual layout, not just the CSS appearance.
+
+The board should use almost all available horizontal space.
+
+Requirements:
+
+- Responsive square aspect ratio.
+- Full available width within sensible screen margins.
+- No unnecessary padding.
+- No oversized surrounding cards.
+- No horizontal overflow.
+- Adequate touch targets.
+- Correct portrait and landscape behavior.
+- Readable status and controls.
+- Appropriate desktop maximum width.
+
+Do not let the explanation panel force the board into a tiny layout.
+
+On mobile, prioritize the board and keep explanations and controls accessible.
+
+Use layout measurements or responsive CSS where needed, rather than arbitrary fixed dimensions.
+
+---
+
+# PART H — INTERACTIVE OPENING LESSONS
+
+## 19. Replace static opening demonstrations
+
+This is another major requirement.
+
+The current opening lesson interface mainly displays a static board position and allows the player to move backward or forward using buttons.
+
+That is insufficient.
+
+The user must physically play the opening moves.
+
+Create an actual interactive opening-learning experience.
+
+### Each lesson should support two distinct modes.
+
+**Mode A — Guided Learning**
+
+The system teaches the opening step by step.
+
+The player chooses which side to learn where appropriate.
+
+- The player starts from the correct position.
+- The opponent automatically plays its part of the verified line.
+- The learner must perform the required move.
+- The system validates the move.
+- Correct moves receive immediate feedback.
+- Incorrect legal moves receive a useful explanation.
+- Hints are available.
+- Arrows illustrate the strategic idea.
+- The next opponent move is played automatically when appropriate.
+
+The player should feel that they are learning by playing.
+
+Do not turn guided learning into merely clicking Next.
+
+**Mode B — Practice**
+
+After the guided lesson, allow the player to reproduce the important moves independently.
+
+The player should:
+
+- Start from the correct opening position.
+- Recreate the important moves.
+- Play the required side.
+- See the opponent's corresponding moves where appropriate.
+- Receive move-validation feedback.
+- Use hints.
+- Review the final move sequence.
+
+The practice mode should reinforce the actual lesson rather than simply repeat the introduction.
+
+## 20. Opening lesson controls
+
+Implement:
+
+- Previous step.
+- Next step where relevant.
+- Undo.
+- Reset.
+- Restart.
+- Board orientation.
+- Move notation.
+- Last-move highlighting.
+- Legal-move indicators.
+- Directional arrows.
+- Promotion handling when applicable.
+- Guided/practice mode switching.
+- Hint access.
+- Completion state.
+
+All move navigation and board interaction must use the same underlying lesson state.
+
+Avoid inconsistent positions between the displayed board, move list, and lesson explanation.
+
+## 21. Opening lesson content
+
+Each opening should teach practical understanding.
+
+Include concise Arabic explanations covering:
+
+- What the opening is.
+- Its central idea.
+- Why the important moves are played.
+- The main plans for White.
+- The main plans for Black.
+- Common beginner mistakes.
+- What each side should look for.
+- A short recap.
+
+Show the recognized English opening name alongside Arabic where appropriate.
+
+Use the existing curated twelve-opening collection as the starting point.
+
+Do not indiscriminately add hundreds of openings.
+
+### Chess accuracy
+
+Verify every opening sequence.
+
+- SAN must match the actual position.
+- FEN must be correct.
+- Every move must be legal.
+- Opponent replies must correspond to the intended line.
+- Board state must not become desynchronized.
+- Explanations must correspond to actual moves.
+
+Do not invent theoretical variations.
+
+Do not present dubious traps as sound opening theory.
+
+The quality of the teaching matters more than the number of openings.
+
+---
+
+# PART I — CHESS PIECES AND BOARD
+
+## 22. Rebuild the default piece set against the reference image
+
+The existing piece renderer is not automatically acceptable.
+
+The supplied third reference image must be treated as the visual specification.
+
+Analyze:
+
+- Pawn silhouette.
+- Knight silhouette.
+- Bishop silhouette.
+- Rook structure.
+- Queen crown.
+- King crown.
+- Base width.
+- Base height.
+- Relative piece heights.
+- Curves.
+- Internal details.
+- Outlines.
+- Shading.
+- Proportions.
+- Visual weight.
+
+Every piece must belong to one coherent family.
+
+The pieces must look like the same designer created all six types for the same chess set.
+
+The black and white pieces should share consistent proportions and construction.
+
+### Existing product rules
+
+Preserve these established requirements:
+
+- Natural ivory white pieces.
+- Natural dark black pieces.
+- No inappropriate brass or gold outline on the chess pieces.
+- No cross on the king.
+- No cross on the bishop.
+- The king has its approved crown and orb character.
+- The queen has its distinctive coronet.
+- The bishop has its distinctive mitre and slit.
+
+UI accents may use copper or warm metallic details where appropriate, but do not apply that treatment indiscriminately to the chess pieces.
+
+Do not copy proprietary Chess.com or Lichess artwork.
+
+The user's supplied reference is the source for the intended Keshat piece style.
+
+## 23. One canonical board and piece renderer
+
+Use one consistent rendering implementation throughout:
+
+- Main game.
+- Bot game.
+- Local game.
+- Online game.
+- Puzzles.
+- Opening lessons.
+- Mini boards.
+- Thumbnails.
+- Previews.
+
+A chess piece must not change shape or style simply because the user moved from the game screen to the Academy.
+
+Inspect SVG behavior carefully:
+
+- Unique gradient identifiers.
+- Correct gradient references.
+- No hidden-board SVG ID conflicts.
+- No CSS overriding the intended shading.
+- No flattened gradients.
+- Crisp rendering.
+- Correct aspect ratio.
+- No clipping.
+
+The current CSS contains puzzle-board overrides that flatten SVG gradients as a workaround for gradient-ID issues.
+
+Verify whether those rules remain necessary.
+
+Remove obsolete overrides only after ensuring the real SVG references work correctly.
+
+Do not trade visual correctness for a superficial fix.
+
+## 24. Board presentation
+
+Improve:
+
+- Board frame.
+- Square contrast.
+- Board colors.
+- Coordinates.
+- Piece shadows.
+- Legal move dots.
+- Capture indicators.
+- Selection.
+- Last move.
+- Check.
+- Promotion.
+- Move animation.
+
+Preserve existing board styles and user preferences where possible.
+
+The default board style and dark/light theme must remain coherent with the brand.
+
+---
+
+# PART J — VOICE COMMUNICATION EXPERIENCE
+
+## 25. Speaking indicator around the player's avatar
+
+This is a new and important social interaction.
+
+When the opponent speaks, the other player must be able to recognize that immediately by looking at the opponent's avatar.
+
+Create a polished speaking indicator around or next to the opponent's profile image.
+
+It should communicate:
+
+**This player is currently speaking.**
+
+### Visual treatment
+
+Use a refined combination of:
+
+- Audio-reactive rings.
+- Subtle sound waves.
+- A small waveform or equalizer treatment.
+- A soft speaking glow.
+- A controlled pulse.
+
+The result should feel like a premium communication interface.
+
+It must not look like a cheap GIF or an endlessly looping decoration.
+
+### Genuine audio responsiveness
+
+The indicator must respond to actual voice activity.
+
+The current `voice.ts` already contains audio analysis using `AnalyserNode`, a speaking threshold, and local/remote speaking state.
+
+Inspect and improve the existing implementation.
+
+Do not unnecessarily create a second unrelated audio-analysis system.
+
+Improve where needed:
+
+- Audio-level smoothing.
+- Speaking thresholds.
+- Noise resistance.
+- Hysteresis to avoid flickering.
+- Activation and deactivation timing.
+- Mobile performance.
+- Audio-context lifecycle.
+- State synchronization.
+
+Where useful, expose a normalized speaking level so the animation can respond to actual voice intensity instead of only using a Boolean value.
+
+### Required states
+
+Represent these states accurately:
+
+- Voice unavailable.
+- Voice disconnected.
+- Connecting.
+- Connected but silent.
+- Opponent currently speaking.
+- Opponent microphone muted.
+- Local microphone muted.
+- Reconnecting.
+- Connection failure.
+
+Do not display a speaking animation just because the voice connection is connected.
+
+Silence must look different from speaking.
+
+Respect reduced-motion preferences.
+
+## 26. Keep speaking indicators attached to the correct player
+
+Ensure that:
+
+- The local player's speaking indicator appears beside the local avatar.
+- The opponent's speaking indicator appears beside the opponent avatar.
+- White/Black orientation changes do not swap identities incorrectly.
+- Reconnection does not assign speaking activity to the wrong player.
+- Missing avatar images have a proper fallback.
+- Spectators do not receive incorrect player identity states.
+
+The indicator should stay consistent across portrait and landscape layouts.
+
+---
+
+# PART K — LOCAL OPPONENT MUTE CONTROL
+
+## 27. Add a dedicated Mute Opponent button
+
+The player must be able to silence the opponent's incoming voice.
+
+Add a dedicated mute/unmute control near the opponent's voice or avatar area.
+
+This feature is separate from the player's own microphone control.
+
+### Required behavior
+
+When the player selects Mute Opponent:
+
+- The opponent's incoming audio is silenced locally.
+- The WebRTC connection remains active.
+- The opponent is not disconnected.
+- The opponent's microphone is not remotely disabled.
+- The text chat continues working.
+- Chess gameplay continues working.
+- The player can unmute at any time.
+
+Use a dedicated local state, for example `opponentAudioMuted`.
+
+Do not reuse or confuse this with the existing `remoteMuted` state, which represents whether the opponent has muted their own microphone.
+
+### Audio implementation
+
+Use a reliable local playback mute mechanism, such as a controlled audio-element volume or an appropriate output gain node.
+
+Preserve remote audio analysis if possible, so that the visual speaking indicator can still accurately show that the opponent is speaking while the local listener has muted playback.
+
+The user may prefer to know that the opponent is speaking even when they are not listening.
+
+### Keep these three actions separate
+
+1. Mute my microphone.
+2. Mute the opponent's incoming audio on my device.
+3. Leave or disconnect from voice.
+
+They must not share confusing labels or unintended behavior.
+
+Add:
+
+- Immediate UI feedback.
+- Clear active/inactive visual states.
+- Accessible labels.
+- Correct Arabic and English wording.
+- Mobile-friendly touch targets.
+- No accidental microphone permission changes.
+
+Do not send a signal that tells the opponent to mute their microphone when the user merely wants to mute incoming audio locally.
+
+---
+
+# PART L — CHAT MESSAGE PREVIEW DURING THE GAME
+
+## 28. Show the latest chat message beside the sender's identity
+
+This is another specific requirement.
+
+When a player sends a chat message, the opponent should be able to see the message preview directly near the sender's avatar and name during the game.
+
+The opponent should not have to open the chat panel just to discover what the player wrote.
+
+### Example
+
+Player A writes:
+
+`Good game!`
+
+Player B should immediately see a small, polished speech bubble near Player A's avatar/name.
+
+The text should be clearly associated with the sender.
+
+Both players' messages should use the same visual system.
+
+### Placement
+
+Show the preview above or alongside the relevant player's identity area.
+
+It should feel like a natural speech bubble connected to that player.
+
+Do not place it randomly in the center of the chessboard.
+
+Do not cover:
+
+- Important pieces.
+- Clocks.
+- Player ratings.
+- Key game controls.
+- The board.
+
+Adapt placement to mobile and desktop.
+
+### Visual quality
+
+The message preview should:
+
+- Have a clear speech-bubble shape.
+- Be compact but readable.
+- Use appropriate depth and contrast.
+- Respect Arabic RTL.
+- Handle English LTR.
+- Handle mixed Arabic/English.
+- Support punctuation and numbers.
+- Display a sensible amount of text.
+- Truncate very long content gracefully.
+- Avoid excessive layout shifts.
+
+Do not make it look like an ordinary browser notification.
+
+### Lifecycle
+
+When a message arrives:
+
+1. Associate it with the authenticated sender.
+2. Update the sender's visible preview.
+3. Display the latest message immediately.
+4. Keep the preview visible long enough to read.
+5. Replace it appropriately when a new message arrives.
+6. Allow the user to open the full chat from the preview or associated interaction.
+
+A reasonable starting display duration is approximately 8 seconds, with appropriate handling for new messages and longer text.
+
+Do not hide a message so quickly that it becomes useless.
+
+The full conversation must remain in the chat history.
+
+### Delivery correctness
+
+Do not display an optimistic message as successfully delivered when it has actually failed.
+
+Where a message is pending, show an appropriate pending state.
+
+When it is acknowledged, mark it delivered.
+
+If it fails:
+
+- Display a clear failure state.
+- Allow retry where safe.
+- Do not create duplicates.
+- Do not leave stale preview bubbles on the screen.
+
+The preview must work when the chat panel is closed.
+
+It must also work when the chat panel is open.
+
+It must remain synchronized across both clients.
+
+---
+
+# PART M — CHAT RELIABILITY
+
+## 29. Fix message delivery and rate-limit behavior
+
+Inspect the entire current chat implementation.
+
+The current Worker applies an anti-spam limit of five messages per ten seconds.
+
+The client also uses optimistic message insertion and matches some server echoes by comparing their text.
+
+This is insufficiently robust for all scenarios.
+
+Improve:
+
+- Stable message IDs.
+- Sender identity.
+- Server acknowledgements.
+- Optimistic message state.
+- Duplicate prevention.
+- Error handling.
+- Rate-limit feedback.
+- Reconnection behavior.
+- Message queue management.
+- Message preview synchronization.
+
+### Important
+
+Two identical messages sent consecutively must not accidentally acknowledge or replace the wrong optimistic entry.
+
+Do not identify a pending message merely by searching for the last message with matching text.
+
+Use stable unique identifiers.
+
+### Offline and reconnect behavior
+
+The current WebSocket client can queue messages while a socket is unavailable.
+
+Review whether chat messages might be replayed after they have become stale.
+
+Do not maintain an unbounded offline queue.
+
+Do not silently send outdated messages after reconnection without the user's knowledge.
+
+Use deliberate delivery semantics.
+
+### Rate limiting
+
+Preserve server-side anti-spam protections.
+
+Provide useful feedback when the user sends messages too quickly.
+
+Use the returned `retryAfterMs` correctly.
+
+Do not show a generic error for every rate-limit event.
+
+Do not solve the UX problem by weakening security or allowing spam.
+
+---
+
+# PART N — WEBRTC AND MULTIPLAYER RELIABILITY
+
+## 30. Voice reliability
+
+The current implementation uses peer-to-peer WebRTC with public STUN servers.
+
+There is no configured TURN service in the current documented setup.
+
+Review and improve:
+
+- Offer/answer negotiation.
+- ICE candidate handling.
+- Candidate ordering.
+- Candidate buffering.
+- Duplicate candidate prevention.
+- Connection states.
+- Reconnection.
+- ICE restart.
+- Microphone permissions.
+- Audio playback restrictions.
+- Mobile Safari behavior.
+- Audio-context cleanup.
+- Resource cleanup when leaving games.
+- Avoiding duplicate remote audio streams.
+
+Do not claim STUN alone guarantees connectivity on every mobile carrier or restrictive NAT.
+
+### TURN support
+
+Provide an optional, secure TURN configuration path where technically appropriate.
+
+Never hardcode TURN credentials in browser code or commit secrets into GitHub.
+
+Use secure environment configuration or short-lived credentials where supported.
+
+Do not require a paid provider for the ordinary Keshat experience.
+
+If no TURN infrastructure is configured, preserve the existing STUN path and explain its limitation clearly.
+
+Do not claim TURN is implemented and operational unless it has actually been configured and tested.
+
+## 31. Critical table-seat assignment issue
+
+The current repository contains a known seat-contract problem that must be investigated and corrected.
+
+The API's `tableShape()` currently returns:
+
+- `seats.white` as a Boolean.
+- `seats.black` as a Boolean.
+
+However, the client `joinOnlineTable()` attempts to interpret those values as objects containing player IDs.
+
+This can lead to the creator being treated as a spectator when their selected seat is already occupied by their own reservation.
+
+The WebSocket `onJoinTable()` can then honor the spectator request and release the existing player seat.
+
+This is a serious correctness issue.
+
+### Required fix
+
+Create a clear API contract that distinguishes:
+
+- Public seat occupancy.
+- Current user's own seat.
+- Authoritative player identity.
+- Spectator state.
+- Available seats.
+
+Do not expose unnecessary private user identities in public lobby responses.
+
+Return the authenticated current user's reserved seat explicitly where required.
+
+Ensure that a user who created or reserved a seat is never silently downgraded to spectator.
+
+The server must remain the final authority for seat ownership.
+
+If a seat mismatch occurs, return an explicit, meaningful error rather than silently changing player role.
+
+### Required tests
+
+Test all of the following:
+
+- Creator selects White.
+- Creator selects Black.
+- Creator selects Random.
+- Second player takes the remaining seat.
+- Creator refreshes the page.
+- Creator reconnects.
+- Player reconnects from another device.
+- Public table.
+- Private table.
+- Rated table.
+- Casual table.
+- Invite link.
+- Quickmatch.
+- Spectator joining a full table.
+- Spectator attempting to take a seat.
+- Both players being assigned the correct identities.
+
+These tests must prove that player seats are stable and server-authoritative.
+
+## 32. Preserve multiplayer features
+
+Preserve and improve existing:
+
+- Table creation.
+- Public/private visibility.
+- Quickmatch.
+- Invites.
+- Share links.
+- QR code flows where already supported.
+- Spectating.
+- Reconnection.
+- Rematches.
+- Takeback consent.
+- Server-authoritative moves.
+- Server-authoritative clocks.
+- Rating updates.
+- Player presence.
+
+Do not remove these features while redesigning the UI.
+
+---
+
+# PART O — TABLE LOBBY AND CREATE TABLE
+
+## 33. Professional chess-club lobby
+
+The Tables section should feel like a real social chess club.
+
+Show useful information with a clear hierarchy:
+
+- Available tables.
+- Recommended tables.
+- Current table.
+- Table host.
+- Player avatar.
+- Country flag.
+- Unified rating.
+- Time control.
+- Rated/casual status.
+- Public/private state where relevant.
+- Available seats.
+- Number of spectators where supported.
+- Join action.
+- Spectate action.
+
+Avoid unnecessary repetition between table cards.
+
+Use the same visual design system for all table states.
+
+## 34. Create Table interface
+
+The Create Table modal must be professionally redesigned.
+
+It should organize:
+
+- Time control.
+- Rated or casual.
+- Public or private.
+- Preferred color.
+- Create action.
+- Cancel action.
+
+The time-control component must use the shared premium selector described earlier.
+
+Make it obvious which settings are active.
+
+Validate incompatible combinations before submission.
+
+Do not let the modal look like a plain form with a few text labels.
+
+---
+
+# PART P — MAIN GAME EXPERIENCE
+
+## 35. Refine the entire live chess game screen
+
+Inspect the game screen carefully.
+
+The chessboard should be the visual anchor.
+
+Player identity, ratings, clocks, captured pieces, move strip, chat, and voice controls should form one organized hierarchy.
+
+Review:
+
+- Top player row.
+- Bottom player row.
+- Board placement.
+- Clock size and visibility.
+- Player name.
+- Avatar.
+- Flag.
+- Unified rating.
+- Captured material.
+- Move list.
+- Game actions.
+- Voice controls.
+- Chat access.
+- Result dialog.
+
+Do not overload the board with unnecessary information.
+
+Make the player identities and clocks immediately readable.
+
+Preserve useful features such as takeback consent, draw options, rematch, and spectator controls.
+
+## 36. Player identity area
+
+The identity area is particularly important because it will also display:
+
+- Speaking activity.
+- Latest chat preview.
+- Microphone state.
+- Local mute state.
+- Opponent mute state.
+
+Organize these states without turning the identity area into a crowded dashboard.
+
+Use progressive disclosure where appropriate.
+
+The name, avatar, rating, and country should remain immediately recognizable.
+
+The voice and message overlays must complement the identity design, not compete with it.
+
+---
+
+# PART Q — RESPONSIVE DESIGN AND PWA
+
+## 37. Mobile-first experience
+
+Mobile is a first-class platform for Keshat.
+
+Test actual responsive behavior rather than assuming desktop CSS will adapt correctly.
+
+At minimum, inspect:
+
+- 320px.
+- 360px.
+- 375px.
+- 390px.
+- 412px.
+- 430px.
+- 768px.
+- 1024px.
+- 1280px.
+- 1440px.
+
+Inspect portrait and landscape behavior.
+
+Ensure:
+
+- No horizontal overflow.
+- Proper RTL.
+- Appropriate touch targets.
+- Proper modal sizing.
+- Stable board dimensions.
+- Readable typography.
+- Proper keyboard behavior.
+- Correct chat layout.
+- Correct player-row placement.
+- No overlapping controls.
+- No content hidden behind the mobile viewport or keyboard.
+
+## 38. Mobile navigation and Back behavior
+
+Preserve sensible internal navigation.
+
+Android Back should:
+
+- Close an open modal first where appropriate.
+- Navigate backward through internal application history.
+- Avoid accidentally abandoning an active game.
+- Request confirmation before leaving an active match when required.
+- Preserve appropriate state.
+- Avoid duplicate navigation entries.
+
+## 39. PWA
+
+Preserve the PWA functionality.
+
+The install button should be displayed on supported mobile/tablet contexts where appropriate, not as an unnecessary desktop control.
+
+Verify:
+
+- Manifest.
+- Icons.
+- Installation.
+- Service-worker caching.
+- Offline loading.
+- Asset updates.
+- Version changes.
+- Avoiding stale cached application shells after deployment.
+
+Do not invalidate useful offline behavior.
+
+Do not introduce a service-worker update loop.
+
+---
+
+# PART R — SOUND AND MICRO-INTERACTIONS
+
+## 40. Audio behavior
+
+Review the existing sound system.
+
+Ensure:
+
+- Move sound.
+- Capture sound.
+- Check sound.
+- Checkmate sound.
+- Draw sound.
+- Promotion sound.
+- Notification sound.
+- Sound volume.
+- Sound on/off preference.
+
+Keep these settings separate from voice communication.
+
+Muting game sound must not accidentally mute voice.
+
+Muting the opponent's voice must not disable move sounds.
+
+Avoid duplicate sound events.
+
+Respect browser audio restrictions.
+
+## 41. Motion and feedback
+
+Use animation to communicate state changes.
+
+Examples:
+
+- A selected time-control tile.
+- A successful puzzle move.
+- An incorrect puzzle move.
+- A correct opening move.
+- A speaking avatar.
+- A new chat preview.
+- A player joining a table.
+- A successful action.
+
+Animations should be deliberate, short, and polished.
+
+No excessive bouncing, flickering, or constant motion.
+
+Support reduced-motion preferences.
+
+---
+
+# PART S — ACCESSIBILITY AND LOCALIZATION
+
+## 42. Arabic-first quality
+
+Arabic is the primary product language.
+
+Ensure:
+
+- Correct RTL layout.
+- Natural Arabic phrasing.
+- Appropriate chess terminology.
+- Correct number rendering.
+- Correct mixed Arabic/English handling.
+- Correct SAN notation direction.
+- Correct punctuation.
+- Good text alignment.
+- No overflow from long Arabic text.
+
+English must remain supported.
+
+Do not duplicate the same string across many screens.
+
+Use the existing localization architecture.
+
+Do not hardcode new English-only controls.
+
+## 43. Accessibility
+
+Review:
+
+- Keyboard navigation.
+- Focus states.
+- Accessible labels.
+- Screen reader behavior.
+- Contrast.
+- Button semantics.
+- Modal focus management.
+- Touch targets.
+- Tooltips.
+- Reduced motion.
+- Dynamic status announcements.
+
+Custom selectors must remain keyboard accessible.
+
+Do not sacrifice accessibility for visual styling.
+
+---
+
+# PART T — PERFORMANCE, SECURITY AND DATA INTEGRITY
+
+## 44. Performance
+
+Review the application for:
+
+- Unnecessary re-renders.
+- Repeated DOM work.
+- Memory leaks.
+- Duplicate event listeners.
+- Unnecessary polling.
+- Duplicate network requests.
+- WebSocket lifecycle problems.
+- Large initial bundles.
+- Unnecessary Academy loading.
+- SVG overhead.
+- Animation overhead.
+- Service-worker cache problems.
+- Excessive audio processing.
+
+The Academy should remain appropriately lazy-loaded if that is still the best architecture.
+
+Do not sacrifice the performance of the live chessboard to add decorative elements.
+
+## 45. Security
+
+Preserve and review:
+
+- Server-side move validation.
+- Server-side clock authority.
+- Authentication.
+- Session handling.
+- Identity verification.
+- Authorization.
+- Rate limiting.
+- Chat moderation.
+- Input validation.
+- WebSocket validation.
+- Secure environment configuration.
+
+Never trust the client for critical game state or player identity.
+
+Never expose credentials.
+
+Do not weaken existing security controls to make the experience appear more responsive.
+
+## 46. Data integrity
+
+Preserve:
+
+- Existing users.
+- Guest identities.
+- Google account links.
+- Unified ratings.
+- Historical ratings.
+- Game records.
+- Puzzle progress.
+- Opening lesson progress.
+- Settings.
+- Table history where supported.
+
+Use additive migrations where practical.
+
+Do not reset existing players.
+
+Do not delete records because a new UI uses a different field or display structure.
+
+---
+
+# PART U — TESTING REQUIREMENTS
+
+## 47. Automated tests
+
+Run the existing test suite before and after changes.
+
+The documented existing baseline was 318 tests, but verify the current count and results.
+
+Add tests for new and corrected functionality.
+
+Do not:
+
+- Delete existing tests to obtain a green run.
+- Weaken assertions.
+- Mock away critical behavior.
+- Mark untested features as verified.
+- Ignore test failures.
+- Hide type errors.
+
+Run:
+
+`npm test`
+
+`npm run typecheck`
+
+`npm run build`
+
+Check all relevant test suites.
+
+## 48. Puzzle testing
+
+Test:
+
+- Correct first move.
+- Correct multi-move solution.
+- Wrong legal move.
+- Illegal move.
+- Accidental taps.
+- Promotion.
+- Hint progression.
+- Correct arrows.
+- Failed-puzzle recording.
+- No duplicate recording.
+- Automatic next puzzle.
+- Manual next action.
+- Timer cleanup.
+- No repeated immediate puzzle.
+- Progress persistence.
+- Mobile interactions.
+
+## 49. Opening testing
+
+Test:
+
+- Correct FEN.
+- Correct SAN.
+- Legal move generation.
+- White learning mode.
+- Black learning mode where supported.
+- Automatic opponent replies.
+- Correct learner move.
+- Incorrect learner move.
+- Hint use.
+- Arrow orientation.
+- Undo.
+- Reset.
+- Restart.
+- Practice mode.
+- Lesson completion.
+- Progress persistence.
+
+## 50. Voice testing
+
+Test:
+
+- Microphone permission granted.
+- Microphone permission denied.
+- Voice connecting.
+- Voice connected.
+- Opponent speaking.
+- Opponent silent.
+- Opponent microphone muted.
+- Local microphone muted.
+- Local opponent-audio mute.
+- Local unmute.
+- Voice disconnection.
+- Reconnection.
+- Leaving a game.
+- No duplicated streams.
+- Proper cleanup.
+
+Verify that muting incoming audio does not disconnect or mute the opponent's microphone.
+
+## 51. Chat testing
+
+Test:
+
+- Sending a message.
+- Receiving a message.
+- Latest-message preview.
+- Correct sender association.
+- Arabic text.
+- English text.
+- Mixed text.
+- Long messages.
+- Rapid messages.
+- Duplicate text messages.
+- Failed delivery.
+- Retry.
+- Reconnection.
+- Rate limiting.
+- Chat history.
+- Preview lifecycle.
+- Mobile positioning.
+
+## 52. Full product regression
+
+Test all major screens after implementation.
+
+A redesigned component must not break:
+
+- Other navigation sections.
+- Existing game modes.
+- Table creation.
+- Quickmatch.
+- Account claiming.
+- Player identity.
+- Ratings.
+- Game history.
+- Settings.
+- PWA behavior.
+
+Where real-device testing is unavailable, use browser/device emulation and clearly distinguish that from actual hardware verification.
+
+---
+
+# PART V — IMPLEMENTATION STRATEGY
+
+## 53. Do not stop at an audit report
+
+I want the actual improvements implemented.
+
+Do not respond only with a list of recommendations or a design proposal.
+
+Do not stop after changing the homepage.
+
+Do not implement only the easy visual changes and leave the functional requirements untouched.
+
+Start by inspecting the current architecture and then execute the work.
+
+## 54. Controlled implementation stages
+
+Use this order, adapting it to the actual dependencies:
+
+**Stage 1 — Repository and production audit**
+- Confirm current HEAD.
+- Compare code with production.
+- Inventory all current features.
+- Identify existing regressions.
+- Identify unfinished behavior.
+- Create a prioritized defect list.
+
+**Stage 2 — Critical correctness**
+- Fix the creator-seat/spectator problem.
+- Verify client/server API contracts.
+- Fix persistence and identity issues.
+- Correct chat message delivery states.
+- Address any critical multiplayer regressions.
+
+**Stage 3 — Shared design system**
+- Improve typography.
+- Improve spacing and hierarchy.
+- Create reusable professional selection components.
+- Unify player identity elements.
+- Unify buttons, modals, status indicators, and feedback.
+
+**Stage 4 — Time-control selection**
+- Replace native selectors in Play.
+- Replace native selectors in Create Table.
+- Build and share the same component.
+- Verify backend compatibility.
+
+**Stage 5 — Academy redesign**
+- Improve difficulty and theme selection.
+- Redesign opening cards.
+- Improve Academy hierarchy and progress display.
+- Preserve existing data.
+
+**Stage 6 — Interactive puzzles**
+- Implement terminal failure state.
+- Correct legal-move validation.
+- Reveal the solution.
+- Provide explanatory feedback.
+- Implement automatic next-puzzle progression.
+- Add directional arrows.
+- Fix mobile board sizing.
+
+**Stage 7 — Interactive openings**
+- Add guided learning.
+- Add player-executed moves.
+- Add automatic opponent replies.
+- Add practice mode.
+- Verify every move and explanation.
+
+**Stage 8 — Voice**
+- Improve speaking activity presentation.
+- Integrate the speaker indicator with player avatars.
+- Add local opponent-audio mute.
+- Improve WebRTC lifecycle and cleanup.
+- Document optional TURN support.
+
+**Stage 9 — Chat**
+- Add the latest-message preview beside player identity.
+- Implement robust message IDs and acknowledgement.
+- Fix pending and failed states.
+- Improve rate-limit behavior and reconnection.
+
+**Stage 10 — Remaining product refinement**
+- Improve the entire game screen.
+- Improve Tables and other sections.
+- Remove redundant UI.
+- Resolve visual inconsistencies.
+- Refine mobile and desktop layouts.
+
+**Stage 11 — Final verification**
+- Run all automated tests.
+- Run typecheck.
+- Run build.
+- Perform actual browser QA.
+- Review responsive screenshots.
+- Run regression tests.
+- Check deployment prerequisites.
+
+Do not let a convenient implementation order cause unrelated components to become inconsistent.
+
+---
+
+# PART W — FINAL ACCEPTANCE CRITERIA
+
+## 55. What counts as complete
+
+The task is not complete merely because:
+
+- The page looks prettier.
+- The project builds.
+- Tests pass without covering the new behavior.
+- A button has been added.
+- A CSS class has been created.
+- A placeholder animation exists.
+- A feature has been described in the documentation.
+
+A feature counts as implemented only when it actually works.
+
+### Required outcomes
+
+**Time controls**
+- Professionally designed interactive options.
+- No primitive native select for the main time-control experience.
+- Shared design and consistent behavior in Play and Create Table.
+
+**Academy**
+- Professional learning interface.
+- Proper difficulty and theme selectors.
+- Attractive opening library.
+- Good mobile behavior.
+
+**Puzzles**
+- Actual board interaction.
+- Correct chess move validation.
+- Wrong legal move immediately becomes a failed attempt.
+- Clear correction and explanation.
+- Hints and arrows.
+- Automatic progression.
+- Progress recorded accurately.
+
+**Openings**
+- Actual learner-controlled moves.
+- Guided mode.
+- Practice mode.
+- Correct opponent replies.
+- Accurate chess notation and position.
+- Useful Arabic explanations and visual guidance.
+
+**Voice**
+- Genuine audio-reactive speaking indicator near the correct avatar.
+- Separate local opponent mute.
+- Independent microphone controls.
+- Reliable cleanup and state handling.
+
+**Chat**
+- New message preview beside the correct sender's avatar/name.
+- Full chat remains available.
+- Correct sender association.
+- Reliable delivery and failure handling.
+
+**Multiplayer**
+- No incorrect creator-to-spectator downgrade.
+- Correct seat reservation.
+- Reliable synchronization and reconnect behavior.
+
+**Complete website**
+- Every section reviewed.
+- Unnecessary repetition removed.
+- Missing states addressed.
+- Functional defects fixed.
+- Visual system consistent.
+- Responsive behavior verified.
+
+---
+
+# PART X — FINAL REPORT
+
+## 56. Provide a factual implementation report
+
+After all work is completed, report:
+
+1. The exact repository HEAD inspected.
+2. The production version compared against it.
+3. The problems discovered.
+4. The bugs corrected.
+5. The interfaces redesigned.
+6. The functionality newly implemented.
+7. The existing features preserved.
+8. The redundant elements removed, with reasons.
+9. The files and modules materially changed.
+10. The automated test results.
+11. The browser QA results.
+12. The responsive viewport checks.
+13. Any remaining limitations.
+14. Any deployment requirements.
+15. Any features not fully verified.
+
+Use explicit status labels:
+
+- **Implemented and verified**
+- **Implemented but not fully verified**
+- **Not implemented**
+- **Requires external configuration**
+- **Requires deployment**
+
+Do not claim production deployment succeeded without evidence.
+
+Do not claim that real devices were tested if only browser emulation was used.
+
+Do not claim a TURN setup works if no TURN service has been configured.
+
+Do not claim a visual reference was matched if the actual image could not be examined.
+
+## 57. Final instruction
+
+This must be treated as a complete product-quality project, not a cosmetic update.
+
+I expect Keshat to have:
+
+- A sophisticated, recognizable visual identity.
+- Professional time-control selection.
+- A genuinely interactive Academy.
+- Chess puzzles that teach through actual board interaction.
+- Opening lessons where the learner plays.
+- Clear arrows, hints, and explanations.
+- Refined player speaking indicators.
+- A dedicated opponent mute control.
+- Live message previews beside player identities.
+- Reliable online functionality.
+- Consistent design across every section.
+- Excellent mobile usability.
+- Reliable data and state handling.
+
+**Use the provided reference images as the visual source of truth. Use Chess.com as a benchmark for interaction depth and learning quality. Preserve Keshat's own brand, architecture, and product decisions.**
+
+Do not leave obvious unfinished components, fake interactions, duplicated controls, or superficial implementations behind.
+
+Inspect the complete product, fix what is wrong, improve what is weak, preserve what already works, implement what is missing, and verify the result.
+
+**The final result should feel like a complete, carefully engineered, premium-quality chess platform — not a collection of partially finished features.**
