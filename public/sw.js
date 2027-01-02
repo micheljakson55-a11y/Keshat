@@ -13,7 +13,7 @@
  * land on the next online load and the freshly referenced assets are
  * precached in the background for offline use.
  */
-const VERSION = 'keshat-v17';
+const VERSION = 'keshat-v18';
 const SHELL = [
   '/',
   '/index.html',

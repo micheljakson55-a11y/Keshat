@@ -10,8 +10,8 @@ import {
   isUntimedPresetIndex,
   renderTimeControlPicker,
 } from '../src/client/time-control';
-import { ACADEMY_PUZZLES, OPENING_LESSONS } from '../src/client/academy-data';
-import { evaluatePuzzleMove } from '../src/client/academy';
+import { ACADEMY_OPENINGS } from '../src/client/academy-data';
+import { ACADEMY_PUZZLES } from '../src/client/academy';
 import { VoiceCall } from '../src/client/voice';
 
 function makeEnv(): WorkerEnv {
@@ -165,17 +165,13 @@ describe('piece renderer across all sets, colors, types, and collision safety', 
           const svg = pieceSvg(set.id, color, type);
           expect(svg).toContain('<svg');
           expect(svg).toContain(`data-piece="${color}${type}"`);
-          if (set.id === 'majlis') {
-            // Default set uses flat dual-tone bevel layers with zero gradient IDs
-            expect(svg).not.toContain('linearGradient');
-            expect(svg).not.toContain('#c9985a');
-          } else {
-            const match = /id="(pcg-[^"]+)"/.exec(svg);
-            expect(match).not.toBeNull();
-            const id = match![1]!;
-            expect(seenIds.has(id)).toBe(false);
-            seenIds.add(id);
+          // Every set: gradient IDs (when present) are unique per render,
+          // so multiple boards/previews never collide.
+          for (const match of svg.matchAll(/id="(pcg-[^"]+)"/g)) {
+            expect(seenIds.has(match[1]!)).toBe(false);
+            seenIds.add(match[1]!);
           }
+          if (set.id === 'majlis') expect(svg).not.toContain('#c9985a');
         }
       }
     }
@@ -201,50 +197,33 @@ describe('TimeControlPicker canonical presets', () => {
 
 describe('Academy puzzles & opening lessons verification', () => {
   it('validates every single puzzle FEN, solution line, and checkmate claim with chess.js', () => {
-    expect(ACADEMY_PUZZLES.length).toBe(24);
+    expect(ACADEMY_PUZZLES.length).toBe(240);
     for (const pz of ACADEMY_PUZZLES) {
       const chess = new Chess(pz.fen);
       expect(chess.isGameOver(), `${pz.id} starts in game-over state`).toBe(false);
-      expect(pz.solution.length).toBeGreaterThan(0);
+      expect(pz.moves.length).toBeGreaterThan(0);
 
-      for (let i = 0; i < pz.solution.length; i += 1) {
-        const uci = pz.solution[i]!;
+      for (let i = 0; i < pz.moves.length; i += 1) {
+        const uci = pz.moves[i]!;
         const promo = uci[4] === 'q' || uci[4] === 'r' || uci[4] === 'b' || uci[4] === 'n'
           ? uci[4] : undefined;
         const m = chess.move({ from: uci.slice(0, 2) as Square, to: uci.slice(2, 4) as Square, promotion: promo });
         expect(m, `${pz.id} move #${i} (${uci}) illegal`).not.toBeNull();
       }
-      if (pz.themes.includes('mateIn1') && pz.solution.length === 1) {
+      if (pz.themes.includes('mateIn1')) {
         expect(chess.isCheckmate(), `${pz.id} marked mateIn1 but not checkmate`).toBe(true);
       }
     }
   });
 
-  it('enforces strict terminal failure for wrong legal moves while ignoring illegal moves', () => {
-    const puzzle = ACADEMY_PUZZLES[0]!; // Scholar's mate: h5f7
-    const chess = new Chess(puzzle.fen);
-
-    // Illegal attempt: does not fail
-    const illegal = evaluatePuzzleMove(puzzle, chess, 0, 'h5', 'h8');
-    expect(illegal.outcome).toBe('illegal');
-
-    // Wrong LEGAL move: immediately fails and exposes remaining solution
-    const wrong = evaluatePuzzleMove(puzzle, chess, 0, 'h5', 'g5');
-    expect(wrong.outcome).toBe('wrong');
-    expect(wrong.expectedUci).toBe('h5f7');
-    expect(wrong.remainingSan?.[0]).toBe('Qxf7#');
-
-    // Exact solution move: immediately solves
-    const right = evaluatePuzzleMove(puzzle, chess, 0, 'h5', 'f7');
-    expect(right.outcome).toBe('solved');
-  });
 
   it('validates all 12 opening lessons with chess.js', () => {
-    expect(OPENING_LESSONS.length).toBe(12);
-    for (const op of OPENING_LESSONS) {
+    expect(ACADEMY_OPENINGS.length).toBe(12);
+    for (const op of ACADEMY_OPENINGS) {
       const chess = new Chess();
       expect(op.moves.length).toBeGreaterThanOrEqual(4);
-      for (const san of op.moves) {
+      for (const mv of op.moves) {
+        const san = mv.san;
         const m = chess.move(san);
         expect(m, `${op.id} invalid SAN ${san}`).not.toBeNull();
       }

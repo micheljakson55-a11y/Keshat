@@ -108,7 +108,7 @@ export interface TableInfo {
   rated: boolean;
   visibility?: string;
   timeControl: OnlineTimeControl;
-  seats: { white: OnlinePlayer | boolean | null; black: OnlinePlayer | boolean | null };
+  seats: { white: OnlinePlayer | null; black: OnlinePlayer | null };
   /** Authenticated caller's reserved seat returned by GET /api/tables/:code. */
   yourSeat?: SeatColor | null;
   /** {white,black} booleans, an array of seats, or a seat — normalized by callers. */

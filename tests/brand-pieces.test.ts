@@ -18,18 +18,23 @@ const COLORS: Color[] = ['w', 'b'];
 
 // Stage 2 palette (brief 2027-01-02)
 const PALETTE = [
-  '#12110F', // bg (AI Studio espresso-charcoal)
-  '#1F1C18', // surface
-  '#28241F', // surface-2
-  '#4F9A6C', // sage accent
-  '#F2ECE1', // ivory text
-  '#C9985A', // bronze
+  '#100D08', // bg
+  '#24201A', // surface
+  '#302A23', // surface-2
+  '#438A61', // green
+  '#509B70', // green bright
+  '#F1E7D0', // ivory
+  '#C7A77C', // gold
+  '#A36C4C', // copper
 ];
 
 describe('Stage 2 brand palette', () => {
-  it('brand.ts carries theme colours', () => {
-    expect(BRAND.themeColor).toBeTruthy();
-    expect(BRAND.backgroundColor).toBeTruthy();
+  it('brand.ts carries the palette and theme colours', () => {
+    expect(BRAND.themeColor).toBe('#100D08');
+    expect(BRAND.backgroundColor).toBe('#100D08');
+    expect(Object.values(BRAND.palette)).toEqual(
+      expect.arrayContaining(PALETTE),
+    );
   });
 
   it('dark theme variables use every palette hex; light theme survives', () => {
@@ -41,10 +46,10 @@ describe('Stage 2 brand palette', () => {
     for (const hex of PALETTE) {
       expect(dark.toUpperCase()).toContain(hex);
     }
-    expect(dark.toLowerCase()).toContain('--bg: #12110f;');
-    expect(dark.toLowerCase()).toContain('--surface: #1f1c18;');
-    expect(dark.toLowerCase()).toContain('--surface-2: #28241f;');
-    expect(dark.toLowerCase()).toContain('--text: #f2ece1;');
+    expect(dark).toContain('--bg: #100D08;');
+    expect(dark).toContain('--surface: #24201A;');
+    expect(dark).toContain('--surface-2: #302A23;');
+    expect(dark).toContain('--text: #F1E7D0;');
     // Light theme still defined and untouched in spirit
     expect(css).toContain(':root[data-theme="light"]');
     expect(css).toContain('--bg: #f5f2eb;');
@@ -73,7 +78,7 @@ describe('Stage 2 brand palette', () => {
     expect(css).toContain('.install-btn {');
     expect(css).toContain('.install-btn[hidden]');
     expect(css).toContain('grid-template-columns: repeat(5, minmax(0, 1fr));');
-    expect(read('../src/client/main.ts')).toContain("['home', 'play', 'learn', 'tables', 'settings']");
+    expect(css).toContain('grid-template-rows: repeat(5, 76px);');
     // Logo tile: ivory + gold ring so the black half stays readable
     expect(css).toMatch(/\.brand \.mark \{[^}]*background: var\(--ivory\);/s);
     expect(css).toMatch(/\.brand \.mark \{[^}]*border: 1\.5px solid var\(--gold\);/s);
@@ -83,8 +88,11 @@ describe('Stage 2 brand palette', () => {
     const css = read('../src/client/styles.css');
     for (const sel of [
       '.exp-options', '.exp-option', '.exp-option.active',
-      '.avatar-choices', '.table-card', '.tables-head',
-      '.ac-hero', '.ac-mini-board', '.ac-opening-card', '.ac-diff-grid',
+      '.default-avatar', '.default-avatar img',
+      '.tables-lobby', '.tables-lobby .table-card', '.create-modal',
+      '.academy', '.puzzle-card', '.puzzle-board', '.puzzle-status',
+      '.puzzle-actions', '.opening-list', '.opening-item', '.opening-card',
+      '.opening-name', '.opening-moves', '.opening-detail',
     ]) {
       expect(css).toContain(sel);
     }
@@ -106,7 +114,7 @@ describe('Stage 2 default piece set', () => {
     for (const color of COLORS) {
       for (const type of TYPES) {
         const svg = pieceSvg(DEFAULT_PIECE_SET, color, type);
-        expect(svg).toContain('<svg class="pc-svg pc-majlis" viewBox="0 0 100 100"');
+        expect(svg).toContain('<svg class="pc-svg" viewBox="0 0 100 100"');
         expect(svg).toContain(`data-piece="${color}${type}"`);
         expect(svg).toContain('</svg>');
         seen.add(svg);
@@ -126,8 +134,8 @@ describe('Stage 2 default piece set', () => {
   it('default set is ivory vs dark grey with no gold/brass outline', () => {
     const white = pieceSvg('majlis', 'w', 'k');
     const black = pieceSvg('majlis', 'b', 'k');
-    expect(white.toLowerCase()).toContain('#f7f6f2');
-    expect(black.toLowerCase()).toContain('#5c5c5c');
+    expect(white).toContain('#F1E7D0');
+    expect(black).toContain('#3C3C3A');
     for (const color of COLORS) {
       for (const type of TYPES) {
         const svg = pieceSvg('majlis', color, type).toLowerCase();
@@ -139,7 +147,7 @@ describe('Stage 2 default piece set', () => {
 
   it('no cross anywhere: king has an orb finial, bishop a slit + ball', () => {
     const src = read('../src/client/pieces.ts');
-    expect(src).toContain('(NO cross)');
+    expect(src).toContain('NO cross anywhere');
     // No plus/cross glyph or cross-named path in any rendered piece
     for (const set of PIECE_SETS) {
       for (const color of COLORS) {
@@ -150,16 +158,16 @@ describe('Stage 2 default piece set', () => {
       }
     }
     // King: single centred orb finial above the crown
-    expect(pieceSvg('majlis', 'w', 'k')).toContain('<circle cx="50" cy="15.5" r="5.8"');
+    expect(pieceSvg('majlis', 'w', 'k')).toContain('<circle cx="50" cy="15.5" r="6"');
     // Queen: five coronet orbs
     const queen = pieceSvg('majlis', 'w', 'q');
-    expect(queen.match(/<circle/g)?.length).toBe(10); // 5 orbs x fill+ring
+    expect(queen.match(/<circle/g)?.length).toBe(5);
     // Bishop: curved slit stroke + small top ball, widest flat base
     const bishop = pieceSvg('majlis', 'b', 'b');
-    expect(bishop).toContain('stroke-width="5.2"');
-    expect(bishop).toContain('<circle cx="50" cy="14.5" r="5.2"');
-    expect(bishop).toContain('M17 89');
+    expect(bishop).toContain('stroke-width="6"');
+    expect(bishop).toContain('<circle cx="50" cy="12.5" r="4.6"');
+    expect(bishop).toContain('M15 90 L85 90');
     // Pawn: ball on dome
-    expect(pieceSvg('majlis', 'w', 'p')).toContain('<circle cx="50" cy="27.5" r="14.5"');
+    expect(pieceSvg('majlis', 'w', 'p')).toContain('<circle cx="50" cy="30" r="12.5"');
   });
 });

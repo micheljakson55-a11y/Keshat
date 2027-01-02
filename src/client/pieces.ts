@@ -1,15 +1,28 @@
 /**
  * Original hand-drawn SVG chess pieces for كشات (Keshat).
  *
- * The default set (`majlis` — Classic) uses clean, bold-outlined modern
- * Staunton silhouettes with warm ivory white pieces and slate-charcoal dark
- * pieces featuring subtle right-side bevel shading (no yellow/brass outlines,
- * no cross on king or bishop, and ZERO shared `<linearGradient>` IDs so
- * pieces render identically across Main Board, Academy, Puzzles, Mini Previews,
- * and Settings thumbnails without gradient-ID collisions).
+ * Every path in this file was drawn from scratch for this project on a
+ * 100×100 grid. No artwork from Chess.com, Lichess, Wikipedia/Cburnett,
+ * or any other source is used, traced, or copied.
  *
- * Alternate sets (`andalus`, `desert`, `minimal`) use unique monotonic
- * gradient IDs so multiple boards/previews on the same page never collide.
+ * Default set ('majlis', Stage 2 2027-01-02): simplified bold
+ * silhouettes in the spirit of Abdulrahman's approved reference
+ * (~/workspace/keshat-icons/pieces-reference.jpg) — pawn as a ball on
+ * a dome, crenellated rook, clean-profile knight, bishop mitre with a
+ * curved slit over a wide flat base, queen five-point coronet, king
+ * rounded two-lobed crown with an orb finial. Flat ivory / dark-grey
+ * fills, one consistent outline weight, one soft side-shade. The
+ * andalus / desert / minimal sets keep their earlier chunkier shapes
+ * and palettes unchanged.
+ *
+ * Abdulrahman's rules (2027-01-01):
+ *  - Natural ivory white and natural black pieces. NO brass/yellow/gold
+ *    outline or frame anywhere — black pieces carry only a thin pale
+ *    edge so they stay readable on dark squares and dark panels.
+ *  - NO cross on the king or the bishop, in any set. The king wears a
+ *    two-lobed crown with a single orb finial; the queen a spiked
+ *    coronet with orbs; the bishop a pointed mitre with a diagonal
+ *    slit and a small ball. King / queen / bishop are unmistakable.
  */
 
 import type { Color, PieceSymbol } from 'chess.js';
@@ -29,8 +42,8 @@ export const PIECE_SETS: PieceSetMeta[] = [
     id: 'majlis',
     nameAr: 'كلاسيكي',
     nameEn: 'Classic',
-    descAr: 'أبيض عاجي ورمادي فحمي، أشكال حديثة واضحة',
-    descEn: 'Warm ivory & charcoal-grey, crisp modern silhouettes',
+    descAr: 'عاجي ورمادي داكن، أشكال بسيطة جريئة',
+    descEn: 'Ivory & dark grey, simple bold shapes',
   },
   {
     id: 'andalus',
@@ -61,160 +74,33 @@ export function isPieceSetId(v: unknown): v is PieceSetId {
   return v === 'majlis' || v === 'andalus' || v === 'desert' || v === 'minimal';
 }
 
-/* ========================================================================== */
-/* Default `majlis` set — dual-tone bevel shading, ZERO gradient IDs          */
-/* Matches the bold-outlined, rounded, warm-ivory / charcoal reference set.   */
-/* ========================================================================== */
-
-interface FlatBevelPalette {
-  fill: string;
-  shade: string;
-  highlight: string;
-  stroke: string;
-  sw: number;
-  slit: string;
-}
-
-const MAJLIS_FLAT: Record<Color, FlatBevelPalette> = {
-  w: {
-    fill: '#f7f6f2',
-    shade: '#d4d3ce',
-    highlight: '#ffffff',
-    stroke: '#1f1e1c',
-    sw: 3.4,
-    slit: '#1f1e1c',
-  },
-  b: {
-    fill: '#5c5c5c',
-    shade: '#3f3f3f',
-    highlight: '#737373',
-    stroke: '#171615',
-    sw: 3.4,
-    slit: '#171615',
-  },
-};
-
-function flatShape(p: FlatBevelPalette, d: string, shadeD = '', highlightD = ''): string {
-  let out = `<path fill="${p.fill}" d="${d}"/>`;
-  if (shadeD) out += `<path fill="${p.shade}" d="${shadeD}"/>`;
-  if (highlightD) out += `<path fill="${p.highlight}" opacity="0.55" d="${highlightD}"/>`;
-  out += `<path fill="none" stroke="${p.stroke}" stroke-width="${p.sw}" stroke-linejoin="round" stroke-linecap="round" d="${d}"/>`;
-  return out;
-}
-
-function flatOrb(p: FlatBevelPalette, cx: number, cy: number, r: number): string {
-  // Subtle right-lower crescent shadow inside the orb without needing clipPath IDs.
-  return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${p.fill}"/>`
-    + `<path fill="${p.shade}" d="M${cx + r * 0.25} ${cy - r * 0.92} A${r} ${r} 0 0 1 ${cx - r * 0.55} ${cy + r * 0.78} A${r * 1.05} ${r * 1.05} 0 0 0 ${cx + r * 0.25} ${cy - r * 0.92} Z"/>`
-    + `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${p.stroke}" stroke-width="${p.sw}"/>`;
-}
-
-function majlisPawn(p: FlatBevelPalette): string {
-  const bodyD = 'M21 89 C19 89 19 82 23 79 C26 70 30 57 40 48 C37 44 37 39 42 36 L58 36 C63 39 63 44 60 48 C70 57 74 70 77 79 C81 82 81 89 79 89 Z';
-  const bodyShade = 'M54 37 C58 40 59 44 56 48 C65 57 69 70 72 79 C75 81 76 85 75 88 L56 88 C58 76 57 60 51 48 C54 44 54 40 51 37 Z';
-  const bodyHi = 'M42 48 C34 57 30 69 27 79 C25 81 24 84 25 86 L34 86 C35 76 38 62 45 50 Z';
-  const headR = 14.5;
-  return flatShape(p, bodyD, bodyShade, bodyHi)
-    + flatOrb(p, 50, 27.5, headR);
-}
-
-function majlisRook(p: FlatBevelPalette): string {
-  const d = 'M20 89 L20 80 L28 74 L30 43 L22 36 L22 18 L34 18 L34 27 L43 27 L43 18 L57 18 L57 27 L66 27 L66 18 L78 18 L78 36 L70 43 L72 74 L80 80 L80 89 Z';
-  const shadeD = 'M59 19 L65 19 L65 28 L59 28 Z M67 19 L76 19 L76 35 L68 42 L70 74 L78 80 L78 88 L56 88 L56 80 L58 74 L58 42 L61 36 Z';
-  const hiD = 'M24 20 L31 20 L31 35 L25 35 Z M32 45 L40 45 L39 73 L32 73 Z';
-  const innerLine = `<path fill="none" stroke="${p.stroke}" stroke-width="${Math.max(2.2, p.sw * 0.72)}" stroke-linecap="round" d="M24 36.5 L76 36.5 M29 43 L71 43 M28 74.5 L72 74.5 M21.5 81.5 L78.5 81.5"/>`;
-  return flatShape(p, d, shadeD, hiD) + innerLine;
-}
-
-function majlisKnight(p: FlatBevelPalette): string {
-  // Sweeping left-facing rounded knight with crisp triangular ear, curved jaw,
-  // clean concave chest, flat wide plinth, and zero cluttered face dots.
-  const d = 'M19 89 L19 81 C19 78 22 76 26 75 C27 65 34 55 43 49 '
-    + 'C37 49 32 52 27 52 C21 52 17 48 18 42 C19 36 25 32 30 27 '
-    + 'C33 23 36 20 39 18 L43 10 L51 17 '
-    + 'C67 21 78 36 79 56 C79 64 78 70 76 75 '
-    + 'C80 76 82 78 82 81 L82 89 Z';
-  const shadeD = 'M50 18 C65 22 76 37 77 56 C77 64 76 70 74 75 C78 76 80 78 80 81 L80 88 L59 88 '
-    + 'C61 77 64 68 65 55 C65 40 58 26 48 20 Z';
-  const hiD = 'M21 43 C22 38 27 34 32 29 C35 25 38 22 41 20 L42 15 L45 19 C38 25 33 32 29 38 C26 42 23 44 21 46 Z';
-  const neckDetail = `<path fill="none" stroke="${p.stroke}" stroke-width="${Math.max(2.1, p.sw * 0.65)}" stroke-linecap="round" d="M26 75.5 L75 75.5 M42 49 C47 45 50 40 50 35"/>`;
-  return flatShape(p, d, shadeD, hiD) + neckDetail;
-}
-
-function majlisBishop(p: FlatBevelPalette): string {
-  // Distinctive broad flared wing-collar base + rounded mitre with angled slit + small top knob (NO cross).
-  const baseD = 'M17 89 L18 79 L36 75 C40 69 40 63 40 61 L60 61 C60 63 60 69 64 75 L82 79 L83 89 C66 86 56 84 50 84 C44 84 34 86 17 89 Z';
-  const baseShade = 'M55 61 L59 61 C59 63 59 69 63 75 L81 79 L82 87 C69 85 60 83 54 83 C56 76 56 68 55 61 Z';
-  const mitreD = 'M41 62 C33 54 31 41 37 29 C41 21 46 18 50 18 C54 18 59 21 63 29 C69 41 67 54 59 62 Z';
-  const mitreShade = 'M51 19 C55 20 59 24 62 30 C67 41 66 53 58 61 L48 61 C54 53 55 41 51 19 Z';
-  const mitreHi = 'M45 24 C40 31 37 41 40 52 L36 53 C33 42 35 31 42 23 Z';
-  const slit = `<path fill="none" stroke="${p.slit}" stroke-width="5.2" stroke-linecap="round" d="M51 39 L63 29"/>`;
-  return flatShape(p, baseD, baseShade)
-    + flatShape(p, mitreD, mitreShade, mitreHi)
-    + slit
-    + flatOrb(p, 50, 14.5, 5.2);
-}
-
-function majlisQueen(p: FlatBevelPalette): string {
-  // Flared 5-point coronet crown with pearl orbs on each tip (clean modern silhouette).
-  const crownD = 'M25 89 C23 89 23 83 25 80 C28 78 29 74 28 69 '
-    + 'L16 39 L30 52 L31 27 L42 47 L50 22 L58 47 L69 27 L70 52 L84 39 '
-    + 'L72 69 C71 74 72 78 75 80 C77 83 77 89 75 89 Z';
-  const shadeD = 'M58 47 L68 29 L69 52 L82 40 L71 69 C70 74 71 78 74 80 C76 83 76 88 74 88 L56 88 C58 79 59 63 58 47 Z';
-  const hiD = 'M20 42 L31 53 L32 30 L39 46 L31 70 L28 70 Z';
-  const band = `<path fill="none" stroke="${p.stroke}" stroke-width="${Math.max(2.1, p.sw * 0.65)}" stroke-linecap="round" d="M29 72 Q50 68 71 72 M26 81 Q50 77 74 81"/>`;
-  const orbs: [number, number, number][] = [
-    [14.5, 34, 4.8],
-    [30.5, 22, 4.8],
-    [50, 17, 5.2],
-    [69.5, 22, 4.8],
-    [85.5, 34, 4.8],
-  ];
-  return flatShape(p, crownD, shadeD, hiD)
-    + band
-    + orbs.map(([cx, cy, r]) => flatOrb(p, cx, cy, r)).join('');
-}
-
-function majlisKing(p: FlatBevelPalette): string {
-  // Regal 2-lobe imperial crown curving to a central notch with a single orb finial (NO cross).
-  const bodyD = 'M24 89 C22 89 22 83 25 80 C28 78 29 74 28 69 '
-    + 'C17 55 13 38 19 29 C24 22 36 22 45 31 C47.5 33.5 49 36.5 50 38 '
-    + 'C51 36.5 52.5 33.5 55 31 C64 22 76 22 81 29 C87 38 83 55 72 69 '
-    + 'C71 74 72 78 75 80 C78 83 78 89 76 89 Z';
-  const shadeD = 'M55 32 C64 23 75 23 80 30 C85 38 82 54 71 69 C70 74 71 78 74 80 C77 83 76 88 74 88 L55 88 C58 76 62 56 55 32 Z';
-  const hiD = 'M22 33 C25 27 33 27 39 32 C31 36 26 47 30 61 L25 60 C19 50 18 39 22 33 Z';
-  const band = `<path fill="none" stroke="${p.stroke}" stroke-width="${Math.max(2.1, p.sw * 0.68)}" stroke-linecap="round" d="M29 71 Q50 67 71 71 M26 81 Q50 77 74 81 M50 38 L50 68"/>`;
-  return flatShape(p, bodyD, shadeD, hiD)
-    + band
-    + `<path fill="${p.fill}" stroke="${p.stroke}" stroke-width="${p.sw * 0.88}" stroke-linecap="round" d="M47 34 L47 22 Q50 20 53 22 L53 34 Z"/>`
-    + flatOrb(p, 50, 15.5, 5.8);
-}
-
-const MAJLIS_DRAWERS: Record<PieceSymbol, (p: FlatBevelPalette) => string> = {
-  p: majlisPawn,
-  r: majlisRook,
-  n: majlisKnight,
-  b: majlisBishop,
-  q: majlisQueen,
-  k: majlisKing,
-};
-
-/* ========================================================================== */
-/* Alternate sets (`andalus`, `desert`, `minimal`) with collision-free IDs     */
-/* ========================================================================== */
-
 interface Palette {
   fill: string;
+  /** vertical gradient stops (top → middle → bottom) for depth */
   grad: [string, string, string];
   stroke: string;
   strokeWidth: number;
+  /** filled accents (orbs, windows) — never yellow/brass */
   accent: string;
+  /** line detail drawn on the fill */
   detail: string;
+  /** bishop slit colour — must contrast hard with the fill */
   slit: string;
+  /** soft sheen stroke (rgba) for a rounded, lit-from-above feel */
   sheen: string;
+  /** flat side-shade fill for the simplified default set */
+  shade?: string;
 }
 
-const ALT_PALETTES: Record<Exclude<PieceSetId, 'majlis'>, Record<Color, Palette>> = {
+const PALETTES: Record<PieceSetId, Record<Color, Palette>> = {
+  // Default (Stage 2): ivory #F1E7D0 vs dark grey. Near-flat fills —
+  // the gradient stops stay within a whisper of the fill so pieces
+  // read as solid silhouettes. Black gets a thin pale edge purely for
+  // legibility on dark squares/panels — no yellow/gold frame.
+  majlis: {
+    w: { fill: '#F1E7D0', grad: ['#FBF5E4', '#F1E7D0', '#DECFA9'], stroke: '#241D14', strokeWidth: 3.2, accent: '#241D14', detail: '#7A6A52', slit: '#241D14', sheen: 'rgba(255,255,255,0)', shade: 'rgba(122,96,58,0.16)' },
+    b: { fill: '#3C3C3A', grad: ['#555552', '#3C3C3A', '#262624'], stroke: '#E4D8BC', strokeWidth: 1.7, accent: '#F1E7D0', detail: '#CFC4AA', slit: '#F1E7D0', sheen: 'rgba(255,255,255,0.20)', shade: 'rgba(0,0,0,0.28)' },
+  },
   andalus: {
     w: { fill: '#f8ecd4', grad: ['#fff6e2', '#f8ecd4', '#e0c69c'], stroke: '#3d1e10', strokeWidth: 3.4, accent: '#b85c38', detail: '#9c4a2f', slit: '#7c3319', sheen: 'rgba(255,255,255,0)' },
     b: { fill: '#6e3420', grad: ['#97552f', '#6e3420', '#431d0e'], stroke: '#f2e0c4', strokeWidth: 2.2, accent: '#f2e0c4', detail: '#f7e3c0', slit: '#f8ecd4', sheen: 'rgba(255,255,255,0.22)' },
@@ -229,7 +115,8 @@ const ALT_PALETTES: Record<Exclude<PieceSetId, 'majlis'>, Record<Color, Palette>
   },
 };
 
-let gradSeq = 0;
+/* ---------- shared building blocks ---------- */
+
 let gradId = '';
 function body(p: Palette, d: string): string {
   return `<path fill="url(#${gradId})" stroke="${p.stroke}" stroke-width="${p.strokeWidth}" stroke-linejoin="round" stroke-linecap="round" d="${d}"/>`;
@@ -243,10 +130,19 @@ function line(p: Palette, d: string, width = 2.4): string {
 function sheen(p: Palette, d: string, width = 3.2): string {
   return `<path fill="none" stroke="${p.sheen}" stroke-width="${width}" stroke-linecap="round" d="${d}"/>`;
 }
+function shade(p: Palette, d: string): string {
+  return p.shade ? `<path fill="${p.shade}" d="${d}"/>` : '';
+}
 function shadow(hw: number): string {
   return `<ellipse cx="50" cy="90.6" rx="${hw + 2}" ry="3.4" fill="#000000" opacity="0.18"/>`;
 }
-function foot(set: Exclude<PieceSetId, 'majlis'>, p: Palette, hw: number): string {
+
+/**
+ * Wide ringed foot shared by every piece (y ≈ 79–90): a curved-top
+ * plinth with a groove line, like a turned wooden base.
+ * hw = half width. Set variants keep their identity in the foot.
+ */
+function foot(set: PieceSetId, p: Palette, hw: number): string {
   const l = 50 - hw;
   const r = 50 + hw;
   if (set === 'andalus') {
@@ -263,15 +159,24 @@ function foot(set: Exclude<PieceSetId, 'majlis'>, p: Palette, hw: number): strin
     return body(p, `M${l} 90 Q${50 - hw * 0.45} 77 50 83.5 Q${50 + hw * 0.45} 77 ${r} 90 Z`)
       + line(p, `M${l + 7} 88 Q50 81.5 ${r - 7} 88`, 2.2);
   }
-  return `<rect fill="url(#${gradId})" stroke="${p.stroke}" stroke-width="${p.strokeWidth}" x="${l}" y="80" width="${hw * 2}" height="10" rx="2"/>`;
+  if (set === 'minimal') {
+    return `<rect fill="url(#${gradId})" stroke="${p.stroke}" stroke-width="${p.strokeWidth}" x="${l}" y="80" width="${hw * 2}" height="10" rx="2"/>`;
+  }
+  return body(p, `M${l} 90 L${r} 90 L${r - 2.5} 81.5 Q50 78 ${l + 2.5} 81.5 Z`)
+    + line(p, `M${l + 5} 86.2 L${r - 5} 86.2`, 2.1);
 }
+
+/** Rounded collar ring (a turned-wood bead) centred at x=50. */
 function collar(p: Palette, hw: number, y: number): string {
   const l = 50 - hw;
   const r = 50 + hw;
   return body(p, `M${l} ${y + 7.5} L${l + 1.5} ${y + 1} Q50 ${y - 2.5} ${r - 1.5} ${y + 1} L${r} ${y + 7.5} Q50 ${y + 10.5} ${l} ${y + 7.5} Z`);
 }
 
-function altPawn(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
+/* ---------- the six pieces: chunky Staunton silhouettes ---------- */
+
+function pawn(set: PieceSetId, p: Palette): string {
+  // Big ball head, bead collar, bell body flaring to a wide foot.
   let s = shadow(25);
   s += body(p, 'M40.5 47 C38.5 57.5 33.5 68 27.5 79 L72.5 79 C66.5 68 61.5 57.5 59.5 47 Z');
   s += collar(p, 16.5, 41.5);
@@ -281,13 +186,17 @@ function altPawn(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
   s += foot(set, p, 25.5);
   return s;
 }
-function altRook(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
+
+function rook(set: PieceSetId, p: Palette): string {
+  // Short, massive tower: three square merlons, walls that taper in,
+  // then flare through a collar ring to the foot.
   let s = shadow(26);
   s += body(p, 'M32 37 L68 37 L65 63 Q50 66.5 35 63 Z');
   s += body(p, 'M24.5 38.5 L24.5 18.5 L36.5 18.5 L36.5 27.5 L44 27.5 L44 18.5 L56 18.5 L56 27.5 L63.5 27.5 L63.5 18.5 L75.5 18.5 L75.5 38.5 Q50 42.5 24.5 38.5 Z');
   s += sheen(p, 'M29.5 23.5 L29.5 34', 3);
-  if (set === 'andalus') s += `<path fill="${p.accent}" d="M44 61 L44 52 Q50 46.5 56 52 L56 61 Z"/>`;
-  else if (set !== 'minimal') {
+  if (set === 'andalus') {
+    s += `<path fill="${p.accent}" d="M44 61 L44 52 Q50 46.5 56 52 L56 61 Z"/>`;
+  } else if (set !== 'minimal') {
     s += line(p, 'M34 46.5 L66 46.5', 2.2);
     s += line(p, 'M44.5 60.5 L44.5 53 Q50 48 55.5 53 L55.5 60.5', 2.2);
   }
@@ -295,15 +204,32 @@ function altRook(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
   s += foot(set, p, 27);
   return s;
 }
-function altKnight(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
-  const head = 'M21.5 48.5 C20.8 44 23 39.8 28 36.5 L37.5 24.5 L39 12.5 L45.5 20 L51.5 12 L55.5 21 C65 26.5 71.5 37 73 50 C74 60 74 70 74 79.5 L33.5 79.5 C32.5 71 33.5 63 37.5 57 C32.5 56 27.5 55 24.8 53 C22.8 51.5 21.3 50.2 21.5 48.5 Z';
+
+function knight(set: PieceSetId, p: Palette): string {
+  // Horse head in profile facing left: pricked ears, long face,
+  // flared muzzle, curved jaw, arched neck with a scalloped mane
+  // sweeping down the back to the foot.
+  const head = 'M21.5 48.5 '
+    + 'C20.8 44 23 39.8 28 36.5 '        // nose up the face
+    + 'L37.5 24.5 '                          // forehead
+    + 'L39 12.5 L45.5 20 '                   // front ear
+    + 'L51.5 12 L55.5 21 '                   // back ear
+    + 'C65 26.5 71.5 37 73 50 '              // crest / mane outer curve
+    + 'C74 60 74 70 74 79.5 '                // back of neck to foot
+    + 'L33.5 79.5 '
+    + 'C32.5 71 33.5 63 37.5 57 '            // chest up to the jaw
+    + 'C32.5 56 27.5 55 24.8 53 '              // jaw underside to chin
+    + 'C22.8 51.5 21.3 50.2 21.5 48.5 Z';        // muzzle front
   let s = shadow(26);
   s += body(p, head);
+  // mane: two scalloped curves inside the crest
   s += line(p, 'M57 24.5 C62.5 31 64.5 41 62.5 53 C61.5 60 62.5 67 65 73', 2.7);
   if (set !== 'minimal') {
     s += line(p, 'M50.5 26.5 C55 33 56 42 54.5 52', 2.1);
+    // cheek / jaw curve
     s += line(p, 'M37.5 56.5 C39.5 50.5 44 46.5 49.5 45.5', 2.1);
   }
+  // eye + nostril + mouth
   s += `<circle cx="41" cy="30.5" r="3.1" fill="${p.detail}"/>`;
   s += `<circle cx="26.5" cy="45" r="2" fill="${p.detail}"/>`;
   s += line(p, 'M23 51.5 Q28 53.5 33 52', 2.2);
@@ -311,7 +237,10 @@ function altKnight(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
   s += foot(set, p, 27.5);
   return s;
 }
-function altBishop(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
+
+function bishop(set: PieceSetId, p: Palette): string {
+  // Pointed mitre bulb with a small ball on top (NO cross), one bold
+  // diagonal slit, bead collar, bell body.
   let s = shadow(25);
   s += body(p, 'M39.5 61 C37.5 68.5 33.5 74.5 29.5 79.5 L70.5 79.5 C66.5 74.5 62.5 68.5 60.5 61 Z');
   s += collar(p, 19.5, 57.5);
@@ -323,7 +252,10 @@ function altBishop(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
   s += foot(set, p, 26);
   return s;
 }
-function altQueen(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
+
+function queen(set: PieceSetId, p: Palette): string {
+  // Five-spike coronet, an orb on every spike, curved crown band,
+  // ribbed bell body, collar ring and wide foot.
   let s = shadow(27);
   s += body(p, 'M37 57 C35 65.5 31.5 72.5 27.5 79.5 L72.5 79.5 C68.5 72.5 65 65.5 63 57 Z');
   if (set !== 'minimal') {
@@ -336,22 +268,29 @@ function altQueen(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
     [26.2, 27.5, 4.6], [38.2, 17.8, 4.6], [50, 13.8, 5], [61.8, 17.8, 4.6], [73.8, 27.5, 4.6],
   ];
   for (const [cx, cy, r] of tips) s += orb(p, cx, cy, r);
-  if (set === 'andalus') s += `<path fill="${p.accent}" d="M44.5 56 L44.5 48.5 Q50 43.5 55.5 48.5 L55.5 56 Z"/>`;
-  else if (set !== 'minimal') {
+  if (set === 'andalus') {
+    s += `<path fill="${p.accent}" d="M44.5 56 L44.5 48.5 Q50 43.5 55.5 48.5 L55.5 56 Z"/>`;
+  } else if (set !== 'minimal') {
     s += line(p, 'M33 51.5 Q50 56 67 51.5', 2.2);
     s += `<circle cx="50" cy="54.5" r="2.7" fill="${p.detail}"/>`;
   }
   s += foot(set, p, 28);
   return s;
 }
-function altKing(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
+
+function king(set: PieceSetId, p: Palette): string {
+  // Regal two-lobed crown (NO cross) with a single orb finial rising
+  // from the centre dip, a jewel diamond on the band, bell body,
+  // collar ring and the widest foot of the set.
   let s = shadow(27.5);
   s += body(p, 'M36.5 57 C34.5 65.5 30.5 72.5 26.5 79.5 L73.5 79.5 C69.5 72.5 65.5 65.5 63.5 57 Z');
   s += collar(p, 22, 67.5);
   s += body(p, 'M26.5 57.5 C22.5 43 26.5 29 35 24 C41.5 20.5 47 25 50 33.5 C53 25 58.5 20.5 65 24 C73.5 29 77.5 43 73.5 57.5 Q50 63 26.5 57.5 Z');
+  // orb finial on a short stem from the centre dip
   s += body(p, 'M47.4 34 L47.4 19.5 Q50 17.8 52.6 19.5 L52.6 34 Z');
   s += orb(p, 50, 13.5, 6);
   s += sheen(p, 'M45.8 10.5 Q48.5 8.8 51.5 9.4', 2.6);
+  // sheen down the left lobe so the crown reads rounded, not flat
   s += sheen(p, 'M31.5 33 C29.5 40 29.8 47 31.5 52.5', 3.4);
   if (set !== 'minimal') {
     s += `<path fill="${p.accent}" d="M50 39.5 L55 45.5 L50 51.5 L45 45.5 Z"/>`;
@@ -361,27 +300,126 @@ function altKing(set: Exclude<PieceSetId, 'majlis'>, p: Palette): string {
   return s;
 }
 
-const ALT_DRAWERS: Record<PieceSymbol, (set: Exclude<PieceSetId, 'majlis'>, p: Palette) => string> = {
-  k: altKing, q: altQueen, r: altRook, b: altBishop, n: altKnight, p: altPawn,
+const DRAWERS: Record<PieceSymbol, (set: PieceSetId, p: Palette) => string> = {
+  k: king, q: queen, r: rook, b: bishop, n: knight, p: pawn,
+};
+
+/* ---------- default set ('majlis'): simplified bold silhouettes ----------
+ * Original paths drawn for Stage 2 in the spirit of the approved
+ * reference: flat fills, wide flat bases, almost no inner detail, so
+ * every piece is unmistakable at ~40px. NO cross anywhere. */
+
+function majlisBase(p: Palette, hw: number): string {
+  const l = 50 - hw;
+  const r = 50 + hw;
+  return body(p, `M${l} 90 L${r} 90 L${r - 3} 80.5 Q50 77 ${l + 3} 80.5 Z`)
+    + line(p, `M${l + 6} 86 L${r - 6} 86`, 2);
+}
+
+function majlisPawn(p: Palette): string {
+  // Ball on a smooth dome — no collar, no stem.
+  let s = shadow(25);
+  s += body(p, 'M50 43.5 C57.5 43.5 62.5 49 64.5 56 C70.5 61.5 74.5 70.5 75.5 80 L24.5 80 C25.5 70.5 29.5 61.5 35.5 56 C37.5 49 42.5 43.5 50 43.5 Z');
+  s += shade(p, 'M58 47 C63 52 66 58 70 65 C73 70 75 75 75.5 80 L64 80 C63 68 61 56 58 47 Z');
+  s += orb(p, 50, 30, 12.5);
+  s += shade(p, 'M56 20.5 C60.5 24 62.5 29 61.5 34.5 C60.5 39 57.5 42 54 42.8 C57 36.5 57.5 28 56 20.5 Z');
+  s += majlisBase(p, 26);
+  return s;
+}
+
+function majlisRook(p: Palette): string {
+  // Three square merlons on a plain tapered tower.
+  let s = shadow(26);
+  s += body(p, 'M31 80 L34 43 L66 43 L69 80 Z');
+  s += shade(p, 'M58 43 L66 43 L69 80 L59 80 C58.5 68 58.2 55 58 43 Z');
+  s += body(p, 'M27 45 L27 22 L38 22 L38 31.5 L45 31.5 L45 22 L55 22 L55 31.5 L62 31.5 L62 22 L73 22 L73 45 Q50 49 27 45 Z');
+  s += line(p, 'M35 56 L65 56', 2.2);
+  s += majlisBase(p, 27);
+  return s;
+}
+
+function majlisKnight(p: Palette): string {
+  // Clean horse profile facing left: one ear, long face, arched neck,
+  // a single mane curve. No scallops, no jaw clutter.
+  const head = 'M22 47 '
+    + 'C23 41.5 27.5 36.5 33 32.5 '   // muzzle up the face
+    + 'L40 19 L42.5 11.5 L48.5 19.5 ' // forehead + single ear
+    + 'C59 23 67 32 70 44 '           // crest
+    + 'C72 56 72.5 68 72.5 80 '       // back of neck
+    + 'L28.5 80 '
+    + 'C29.5 71 32 63.5 37.5 57.5 '   // chest to jaw
+    + 'C31.5 56.5 26 54.5 23.5 52 '   // jaw underside
+    + 'C22 50.5 21.6 48.8 22 47 Z';   // muzzle front
+  let s = shadow(26);
+  s += body(p, head);
+  s += shade(p, 'M57 27 C64 33 68 42 69.5 53 C70.5 62 71 71 71.2 80 L60 80 C61 62 60 43 57 27 Z');
+  s += line(p, 'M53 25.5 C59.5 33 62.5 43 61.5 55', 2.6);
+  s += `<circle cx="40.5" cy="29.5" r="3" fill="${p.detail}"/>`;
+  s += `<circle cx="27" cy="44.5" r="1.9" fill="${p.detail}"/>`;
+  s += majlisBase(p, 27.5);
+  return s;
+}
+
+function majlisBishop(p: Palette): string {
+  // Round mitre bulb, small top ball, one curved slit, short stem,
+  // and the widest flat base of the set (raised centre, like the
+  // reference). NO cross.
+  let s = shadow(33);
+  s += body(p, 'M41 62 L59 62 L63 77 L37 77 Z');
+  s += body(p, 'M50 17.5 C59.5 25.5 65.5 34.5 65.5 44.5 C65.5 55 58.5 62.5 50 62.5 C41.5 62.5 34.5 55 34.5 44.5 C34.5 34.5 40.5 25.5 50 17.5 Z');
+  s += shade(p, 'M57 26 C62 32 64.5 39 64 46 C63.5 53 59.5 58.5 54.5 60.5 C57.5 49 57.8 37 57 26 Z');
+  s += orb(p, 50, 12.5, 4.6);
+  s += `<path fill="none" stroke="${p.slit}" stroke-width="6" stroke-linecap="round" d="M42.5 33.5 Q51 41 56.5 51.5"/>`;
+  s += body(p, 'M15 90 L85 90 L82 80.5 L63.5 80.5 Q50 73.5 36.5 80.5 L18 80.5 Z');
+  return s;
+}
+
+function majlisQueen(p: Palette): string {
+  // Five-point coronet, an orb on every point, plain bell body.
+  let s = shadow(27);
+  s += body(p, 'M36.5 65 C34.5 70.5 31 75.5 28 80 L72 80 C69 75.5 65.5 70.5 63.5 65 Z');
+  s += body(p, 'M27.5 65.5 C26.5 53.5 24.5 41 23 30.5 L35 46.5 L39 26.5 L46 44.5 L50 24.5 L54 44.5 L61 26.5 L65 46.5 L77 30.5 C75.5 41 73.5 53.5 72.5 65.5 Q50 70.5 27.5 65.5 Z');
+  s += shade(p, 'M63 38 L65 46.5 L77 30.5 C75.5 41 73.5 53.5 72.5 65.5 Q64 67.5 58 67.8 C60 57 61.5 47 63 38 Z');
+  const tips: [number, number][] = [[23, 26.5], [39, 22.5], [50, 20.5], [61, 22.5], [77, 26.5]];
+  for (const [cx, cy] of tips) s += orb(p, cx, cy, 4.3);
+  s += line(p, 'M33 58.5 Q50 62.5 67 58.5', 2.2);
+  s += majlisBase(p, 28);
+  return s;
+}
+
+function majlisKing(p: Palette): string {
+  // Rounded two-lobed crown with a single orb finial and two small
+  // window dashes. NO cross.
+  let s = shadow(27.5);
+  s += body(p, 'M36 65 C34 70.5 30.5 75.5 27.5 80 L72.5 80 C69.5 75.5 66 70.5 64 65 Z');
+  s += body(p, 'M27 65.5 C23.5 49 27.5 33 37 27.5 C43.5 24 48.5 28.5 50 36 C51.5 28.5 56.5 24 63 27.5 C72.5 33 76.5 49 73 65.5 Q50 70.5 27 65.5 Z');
+  s += shade(p, 'M63 28.5 C71 34.5 74.5 49.5 71.5 64.8 Q64.5 67 58 67.6 C61 54 62 40.5 63 28.5 Z');
+  s += body(p, 'M47.6 35 L47.6 22.5 Q50 20.8 52.4 22.5 L52.4 35 Z');
+  s += orb(p, 50, 15.5, 6);
+  s += `<path fill="none" stroke="${p.detail}" stroke-width="4.4" stroke-linecap="round" d="M35.5 42.5 L41.5 48.5"/>`;
+  s += `<path fill="none" stroke="${p.detail}" stroke-width="4.4" stroke-linecap="round" d="M64.5 42.5 L58.5 48.5"/>`;
+  s += line(p, 'M33 59.5 Q50 63.5 67 59.5', 2.2);
+  s += majlisBase(p, 28.5);
+  return s;
+}
+
+const MAJLIS_DRAWERS: Record<PieceSymbol, (p: Palette) => string> = {
+  k: majlisKing, q: majlisQueen, r: majlisRook, b: majlisBishop, n: majlisKnight, p: majlisPawn,
 };
 
 /**
  * Inline SVG for one piece. viewBox 0 0 100 100, decorative
  * (aria-hidden) — callers provide accessible names around it.
  */
+let gradSeq = 0;
 export function pieceSvg(set: PieceSetId, color: Color, type: PieceSymbol): string {
-  if (set === 'majlis') {
-    const palette = MAJLIS_FLAT[color];
-    return `<svg class="pc-svg pc-majlis" viewBox="0 0 100 100" aria-hidden="true" focusable="false" `
-      + `data-piece="${color}${type}"><g transform="translate(50 51) scale(1.04) translate(-50 -51)">${MAJLIS_DRAWERS[type](palette)}</g></svg>`;
-  }
-  const palette = ALT_PALETTES[set][color];
-  gradSeq += 1;
-  gradId = `pcg-${set}-${color}-${gradSeq}`;
+  const palette = PALETTES[set][color];
+  // Unique per instance: shared IDs break when another board is display:none.
+  gradId = `pcg-${set}-${color}-${++gradSeq}`;
   const [top, mid, bottom] = palette.grad;
   const defs = `<defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">`
     + `<stop offset="0" stop-color="${top}"/><stop offset="0.55" stop-color="${mid}"/>`
     + `<stop offset="1" stop-color="${bottom}"/></linearGradient></defs>`;
   return `<svg class="pc-svg" viewBox="0 0 100 100" aria-hidden="true" focusable="false" `
-    + `data-piece="${color}${type}">${defs}<g transform="translate(50 52) scale(1.07) translate(-50 -52)">${ALT_DRAWERS[type](set, palette)}</g></svg>`;
+    + `data-piece="${color}${type}">${defs}<g transform="translate(50 52) scale(1.07) translate(-50 -52)">${set === 'majlis' ? MAJLIS_DRAWERS[type](palette) : DRAWERS[type](set, palette)}</g></svg>`;
 }
