@@ -18,8 +18,8 @@ Arabic UI copy, Arabic voice rooms), and light enough to run on free tiers.
 (settings «المظهر», dark default, warm-paper light, no-flash boot). Online tables
 > (Durable Object per table, server-authoritative moves/clocks), guest
 > identity + Glicko-2 ratings, invite links, text chat, quickmatch, and
-> 1v1 WebRTC peer-to-peer voice are implemented and locally verified
-> (230 tests incl. a two-client simulated game). Deploy = `docs/DEPLOY.md`
+> 1v1 WebRTC peer-to-peer voice are implemented and locally verified.
+> Deploy = `docs/DEPLOY.md`
 > (one Worker: API + DO + D1 + static PWA, free tiers). Google one-tap
 > verification is implemented behind `GOOGLE_CLIENT_ID`; until the OAuth
 > client is created it honestly returns `google_not_configured`.
@@ -80,7 +80,7 @@ majlis-chess/
 │   ├── shared/             chess core shared by client (and later worker):
 │   │                       types, game logic on top of chess.js, ratings math
 │   ├── client/             PWA UI: board, tables, chat, i18n (Arabic-first RTL)
-│   └── worker/             Workers API + Table Durable Object (built, undeployed)
+│   └── worker/             Workers API + Table Durable Object (deployed)
 │       ├── index.ts        /api/* routes, auth, quickmatch, lobby
 │       ├── table-core.ts   transport-agnostic table room logic
 │       └── table-do.ts     Durable Object wrapper (hibernation, alarms)
@@ -108,8 +108,9 @@ npm run build      # typecheck + production build into dist/
 npm run preview    # serve the production build locally
 ```
 
-Deploy runbook: **`docs/DEPLOY.md`** (backend not yet deployed). One Worker
-serves `/api/*` + Durable Objects and the static PWA on one origin.
+Deploy runbook: **`docs/DEPLOY.md`**. The Pages front door calls the
+Worker (`/api/*` + Durable Objects + D1) cross-origin; the Worker allows
+exactly that Origin.
 
 ## Roadmap
 
@@ -117,7 +118,7 @@ serves `/api/*` + Durable Objects and the static PWA on one origin.
 |---|---|---|
 | **0** | Prototype: board, 3 visual styles, playable vs. built-in opponent. Approved — "impressive, beyond expectations." | ✅ done |
 | **1** | **Local foundation:** shared chess core, client PWA shell, tests, protocol + architecture docs, D1 schema. | ✅ done |
-| **2** | **Backend:** Durable Object tables, server-authoritative moves/clocks; D1 guest-first accounts (**Google one-tap** saves progress, guest claimed in place), Glicko-2 ratings, history; invite link/code; text chat; reconnect/resync; quickmatch; lobby. | ✅ built, not yet deployed |
+| **2** | **Backend:** Durable Object tables, server-authoritative moves/clocks; D1 guest-first accounts (**Google one-tap** saves progress, guest claimed in place), Glicko-2 ratings, history; invite link/code; text chat; reconnect/resync; quickmatch; lobby. | ✅ deployed |
 | **3** | **Voice + spectating:** 1v1 **WebRTC P2P voice** (signaling via table DO, free STUN; symmetric-NAT may fail — TURN/LiveKit later), spectator seats with chat. Spectator voice listen-only later. | ✅ 1v1 built |
 | **4** | **Polish:** anti-cheat hardening, moderation/reporting tools, tournaments/majlis leagues, performance + accessibility pass. **Monetization only later**, if real usage exists — never before. | planned |
 
@@ -169,6 +170,51 @@ paying-scale usage" decision, not a launch cost.
 **Paid triggers, in order:** Workers $5/mo when daily requests approach
 100k; LiveKit $50/mo only if voice demand proves out. Nothing is spent
 before those triggers are actually hit.
+
+## Evolution update (2027-01-02) — implemented locally, NOT yet published
+
+The following is built and verified **locally only**; it is **not** live at
+keshat.pages.dev yet (the live site still serves the previous release).
+Local verification: **318/318 tests**, typecheck and production build pass;
+headless-Chromium visual QA at 412px (home/game/tables/learn/puzzle/
+settings) + 320px home, no horizontal overflow (`qa/evo-*.png`).
+Service worker: **keshat-v16** (`public/sw.js`).
+
+- **التعلّم (Learn) academy**, lazy-loaded chunk: **240 real puzzles** from
+  the Lichess open puzzle database (**CC0**, sampled 2027-01-02, four
+  rating bands × 60; provenance in `src/client/academy-data.ts`), daily
+  puzzle, band/theme filters, hints, solution reveal, local progress; plus
+  **12 opening lessons** (standard main lines, original Arabic notes,
+  every SAN move legality-checked in tests). Fifth bottom-nav item:
+  الرئيسية · العب · التعلّم · الطاولات · الإعدادات.
+- **Guest experience level:** onboarding asks beginner / intermediate /
+  advanced; it seeds the initial rating **100 / 600 / 1200** (RD 350) for
+  a brand-new guest (or brand-new Google account). Omitted = legacy 1500
+  seed; invalid = `400 invalid_experience`. It never re-seeds or resets
+  an existing account, and claiming a guest into Google preserves rating,
+  experience and history exactly.
+- **Automatic country flag:** derived server-side only from Cloudflare
+  `request.cf.country` (guest create, Google auth, `GET`/`PATCH /api/me`);
+  any client-sent `country` is ignored, and invalid/non-country values
+  (`XX`, `T1`, absent) keep the stored value. No manual flag picker.
+- **One unified rating (التصنيف العام):** the primary displayed rating is
+  the unified `overall` Glicko-2 rating, moved by every rated game at any
+  time control. Per-category ratings (bullet/blitz/rapid/classical) are
+  kept as detail/compatibility only. Seat/host identity, `/api/me`
+  (`rating` + `ratings.overall`) and `game_over`/`ratings_updated`
+  payloads all carry the unified value (see `docs/protocol.md`).
+- **Seat avatar:** seat identity carries `avatarUrl` (Google profile
+  picture when signed in, `null` for guests) through the Worker → DO
+  internal headers into snapshot/presence, so both players see it.
+- **Deploy prerequisites (not done yet):** run the additive D1 migration
+  in `db/schema.sql` **before or with** the deploy —
+  `ALTER TABLE users ADD COLUMN experience TEXT CHECK (experience IN
+  ('beginner','intermediate','advanced'));` (existing rows get `NULL` =
+  legacy, ratings untouched; the Worker falls back to a column-less
+  insert if ordering slips, but then level labels are not persisted).
+  PNG icons (`public/icons/icon-*.png`, `logo-identity.png`) are binary
+  assets: a text-only push cannot carry them — publish them as files or
+  the deployed site keeps the old/missing icons.
 
 ## Licensing of assets
 

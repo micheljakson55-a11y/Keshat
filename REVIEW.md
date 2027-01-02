@@ -12,7 +12,8 @@ Arabic RTL is the primary interface; English is the second language.
 
 - **Home page first** (not straight into a game): player chip (name, flag,
   التصنيف rating), previous games, stats, bottom navigation
-  (الرئيسية · العب · الطاولات · الإعدادات). One clear play section.
+  (الرئيسية · العب · التعلّم · الطاولات · الإعدادات — التعلّم is part of
+  the unpublished evolution update below). One clear play section.
 - **Guest-first access contract:** guests get FULL play, chat and voice.
   Sign-in only saves progress (rating, history, name, settings) and never
   gates anything. Invite link `/?table=CODE` lands a friend straight at
@@ -33,11 +34,12 @@ Arabic RTL is the primary interface; English is the second language.
   on touch devices the keyboard dismisses itself.
 - **Modes:** online quickmatch/tables, vs built-in bot (~800/1300/1800),
   local two-player. Time controls 1+0 … 10+5 and no-clock.
-- **Ratings:** Glicko-2 internally, displayed as Elo/«التصنيف», per
-  time-control category.
+- **Ratings:** Glicko-2 internally. Live release: per time-control
+  category. Evolution update (local, unpublished): one **unified overall
+  rating** (التصنيف العام) as the primary display, categories as detail.
 - **Design:** charcoal layered surfaces with warm copper accents and a
-  soft sage-green primary; large, high-contrast type (the owner has weak
-  eyesight — accessibility is a real requirement, not a nicety).
+  soft sage-green primary; large, clear, high-contrast type
+  (accessibility is a real requirement, not a nicety).
   Dark/light themes (settings «المظهر», dark default; warm-paper light
   theme, board styles unchanged, theme resolved pre-paint to avoid flash).
 
@@ -58,6 +60,26 @@ Arabic RTL is the primary interface; English is the second language.
   Only the public Client ID is needed; no secret.
 - Free-tier constraint throughout: zero spend until measured scale
   triggers (see README capacity math).
+- **Evolution update (2027-01-02) is implemented locally and NOT yet
+  published** — do not expect it on the live site. It adds: التعلّم
+  academy (lazy chunk; **240 Lichess CC0 puzzles** in 4 rating bands +
+  daily puzzle + **12 opening lessons** with original Arabic notes),
+  guest onboarding experience level seeding the initial rating
+  (beginner/intermediate/advanced = **100/600/1200**, RD 350; omitted =
+  legacy 1500; never re-seeds an existing account; Google claim
+  preserves rating/experience/history), automatic country flag from
+  Cloudflare `request.cf.country` only (client-sent country ignored;
+  `XX`/`T1`/absent keeps stored value), one unified overall rating as
+  the primary payload everywhere (seat/host, `/api/me`, `game_over`),
+  and `avatarUrl` on seat identity. Service worker **keshat-v16**.
+  Verified locally: **318/318 tests**, typecheck + build pass, 412px
+  visual QA (`qa/evo-*.png`, no horizontal overflow).
+  **Before/with deploy:** run the additive D1 migration
+  `ALTER TABLE users ADD COLUMN experience TEXT CHECK (experience IN
+  ('beginner','intermediate','advanced'));` (see `db/schema.sql`;
+  Worker falls back to a column-less insert if it has not run, but
+  level labels then are not persisted). PNG icons are binary — a
+  text-only push cannot carry `public/icons/*.png`; publish as files.
 
 ## Architecture map
 
@@ -75,7 +97,7 @@ src/client/           PWA UI (vanilla TS, no framework)
 src/shared/           chess core shared by client AND server
   game.ts             authoritative state machine on chess.js
   clock.ts, rating.ts (Glicko-2), types.ts
-src/worker/           Cloudflare Worker backend (not yet deployed)
+src/worker/           Cloudflare Worker backend (deployed)
   index.ts            /api/* routes, auth, quickmatch, lobby
   table-core.ts       transport-agnostic table room logic
   table-do.ts         Durable Object wrapper (hibernation, alarms)
@@ -100,9 +122,10 @@ npm run dev        # Vite dev server (client; online needs the Worker)
 npm run build      # typecheck + production build into dist/
 ```
 
-Note: PNG PWA icons (`public/icons/icon-*.png`) are binary assets; if your
-copy of the repo lacks them, regenerate from `public/icons/icon.svg` at
-192×192, 512×512, and a maskable 512×512.
+Note: PNG PWA icons (`public/icons/icon-*.png`, app icon = flat half-ivory/
+half-black king) and `public/icons/logo-identity.png` (site identity beside
+the كشات wordmark) are binary assets; text-only pushes cannot carry them, so
+they must be uploaded to the repo as files.
 
 ## Merged from external review (2027-01-01, AI Studio commit 902dce4)
 
@@ -119,11 +142,11 @@ main.ts verbatim — colours, navigation, transitions, spacing and their
 smaller base type included. Our merged features (WS tickets, moderation,
 takeback, voice toggle, chat keyboard-drop, hint/focus, flags) were
 verified present in that base; no breakage fixes were needed (no
-horizontal overflow 320–1280, 231/231 tests). SW keshat-v14.
+horizontal overflow 320–1280, 231/231 tests). SW keshat-v15.
 
 ## Known limitations (please verify / challenge these)
 
-- Online backend undeployed; two-real-device voice, carrier-NAT behaviour
+- Two-real-device voice, carrier-NAT behaviour
   (STUN-only P2P can fail on symmetric NAT — no TURN yet), and install
   prompts are unverified on real devices.
 - Guest identity lives in browser storage; clearing it loses the guest
@@ -134,7 +157,7 @@ horizontal overflow 320–1280, 231/231 tests). SW keshat-v14.
   hand-rolled. The hint/eval is a small built-in estimator, honestly
   labelled — no Stockfish yet.
 - Previous-games history stores summaries, not PGNs, so tap-to-review is
-  limited. Server history joins once the backend deploys.
+  limited.
 
 ## What we want from your review
 
@@ -150,8 +173,7 @@ Concrete, file-and-line findings, prioritised by severity. Especially:
    transitions, PWA install/offline behaviour.
 4. **Performance** — bundle size, render/animation cost, service-worker
    caching correctness, free-tier request budget.
-5. **Accessibility** — large clear high-contrast text, weak-eyesight
-   usability, focus states, reduced motion, screen-reader basics.
+5. **Accessibility** — large clear high-contrast text usability, focus states, reduced motion, screen-reader basics.
 6. **Arabic RTL** — bidi correctness (names, numbers, SAN moves), Arabic
    copy quality, Arabic-Indic numerals, flag/name rendering.
 

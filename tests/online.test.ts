@@ -51,20 +51,25 @@ function makeWorld(googleFetch?: typeof fetch) {
   async function api(
     method: string,
     path: string,
-    opts: { token?: string; body?: unknown; headers?: Record<string, string>; env?: WorkerEnv } = {},
+    opts: {
+      token?: string; body?: unknown; headers?: Record<string, string>;
+      env?: WorkerEnv; cfCountry?: string;
+    } = {},
   ): Promise<{ status: number; json: Json; headers: Headers }> {
-    const response = await worker.fetch(
-      new Request(`https://keshat.example${path}`, {
-        method,
-        headers: {
-          'content-type': 'application/json',
-          ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
-          ...(opts.headers ?? {}),
-        },
-        ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-      }),
-      opts.env ?? {},
-    );
+    const request = new Request(`https://keshat.example${path}`, {
+      method,
+      headers: {
+        'content-type': 'application/json',
+        ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
+        ...(opts.headers ?? {}),
+      },
+      ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    });
+    // Country is automatic: only request.cf.country counts, body is ignored.
+    if (opts.cfCountry !== undefined) {
+      Object.defineProperty(request, 'cf', { value: { country: opts.cfCountry } });
+    }
+    const response = await worker.fetch(request, opts.env ?? {});
     const text = await response.text();
     return {
       status: response.status,
@@ -73,8 +78,9 @@ function makeWorld(googleFetch?: typeof fetch) {
     };
   }
 
-  async function guest(name?: string, country?: string): Promise<{ token: string; user: Json }> {
-    const { status, json } = await api('POST', '/api/guest', { body: { name, country } });
+  // Second arg is the connection country (request.cf), never a body field.
+  async function guest(name?: string, cfCountry?: string): Promise<{ token: string; user: Json }> {
+    const { status, json } = await api('POST', '/api/guest', { body: { name }, cfCountry });
     expect(status).toBe(201);
     return json as { token: string; user: Json };
   }
@@ -158,20 +164,24 @@ describe('guest auth + profile', () => {
     expect((await world.api('GET', '/api/me', { token: 'ksh_nope' })).status).toBe(401);
     expect((await world.api('GET', '/api/me')).status).toBe(401);
 
+    // PATCH applies the name; the flag follows cf, body country is ignored.
     const patched = await world.api('PATCH', '/api/me', {
       token,
-      body: { name: '  أبو\u0007 فهد الشطرنجي الطويل جداً جداً جداً جداً  ', country: 'eg' },
+      body: { name: '  أبو\u0007 فهد الشطرنجي الطويل جداً جداً جداً جداً  ', country: 'KW' },
+      cfCountry: 'EG',
     });
     expect(patched.status).toBe(200);
     expect(patched.json.user.country).toBe('EG');
     expect(patched.json.user.name).not.toContain('\u0007');
     expect([...patched.json.user.name].length).toBeLessThanOrEqual(40);
 
-    const cleared = await world.api('PATCH', '/api/me', { token, body: { country: '' } });
-    expect(cleared.json.user.country).toBeNull();
-    expect(
-      (await world.api('PATCH', '/api/me', { token, body: { country: 'SAU' } })).status,
-    ).toBe(400);
+    // No cf: stored flag is kept; a body country cannot clear or set it,
+    // and an invalid body country is ignored rather than an error.
+    const kept = await world.api('PATCH', '/api/me', { token, body: { country: '' } });
+    expect(kept.json.user.country).toBe('EG');
+    const ignored = await world.api('PATCH', '/api/me', { token, body: { country: 'SAU' } });
+    expect(ignored.status).toBe(200);
+    expect(ignored.json.user.country).toBe('EG');
     expect(
       (await world.api('PATCH', '/api/me', { token, body: { name: '   ' } })).status,
     ).toBe(400);

@@ -1,13 +1,19 @@
 /**
- * Original hand-drawn SVG chess pieces for كشات (Keshat) — v4 shapes.
+ * Original hand-drawn SVG chess pieces for كشات (Keshat).
  *
  * Every path in this file was drawn from scratch for this project on a
- * 100×100 grid. The proportions follow the classic Staunton idea —
- * chunky, low-centred silhouettes that fill their square, wide ringed
- * bases, curved bell bodies — so each piece reads instantly at phone
- * size (~44px). No artwork from Chess.com, Lichess, Wikipedia/Cburnett,
- * or any other source is used, traced, or copied; only the general
- * Staunton proportions were studied.
+ * 100×100 grid. No artwork from Chess.com, Lichess, Wikipedia/Cburnett,
+ * or any other source is used, traced, or copied.
+ *
+ * Default set ('majlis', Stage 2 2027-01-02): simplified bold
+ * silhouettes in the spirit of Abdulrahman's approved reference
+ * (~/workspace/keshat-icons/pieces-reference.jpg) — pawn as a ball on
+ * a dome, crenellated rook, clean-profile knight, bishop mitre with a
+ * curved slit over a wide flat base, queen five-point coronet, king
+ * rounded two-lobed crown with an orb finial. Flat ivory / dark-grey
+ * fills, one consistent outline weight, one soft side-shade. The
+ * andalus / desert / minimal sets keep their earlier chunkier shapes
+ * and palettes unchanged.
  *
  * Abdulrahman's rules (2027-01-01):
  *  - Natural ivory white and natural black pieces. NO brass/yellow/gold
@@ -36,8 +42,8 @@ export const PIECE_SETS: PieceSetMeta[] = [
     id: 'majlis',
     nameAr: 'كلاسيكي',
     nameEn: 'Classic',
-    descAr: 'أبيض وأسود طبيعي، أشكال واضحة قوية',
-    descEn: 'Natural white & black, clear strong shapes',
+    descAr: 'عاجي ورمادي داكن، أشكال بسيطة جريئة',
+    descEn: 'Ivory & dark grey, simple bold shapes',
   },
   {
     id: 'andalus',
@@ -82,14 +88,18 @@ interface Palette {
   slit: string;
   /** soft sheen stroke (rgba) for a rounded, lit-from-above feel */
   sheen: string;
+  /** flat side-shade fill for the simplified default set */
+  shade?: string;
 }
 
 const PALETTES: Record<PieceSetId, Record<Color, Palette>> = {
-  // Default: natural ivory vs natural black. Black gets a thin pale
-  // edge (2.0) purely for legibility — no yellow frame.
+  // Default (Stage 2): ivory #F1E7D0 vs dark grey. Near-flat fills —
+  // the gradient stops stay within a whisper of the fill so pieces
+  // read as solid silhouettes. Black gets a thin pale edge purely for
+  // legibility on dark squares/panels — no yellow/gold frame.
   majlis: {
-    w: { fill: '#f8f4e9', grad: ['#ffffff', '#f3ecdb', '#d6c9ae'], stroke: '#1b1712', strokeWidth: 3.4, accent: '#1b1712', detail: '#6f675a', slit: '#1b1712', sheen: 'rgba(255,255,255,0)' },
-    b: { fill: '#1a1815', grad: ['#5b564f', '#2b2824', '#0d0c0b'], stroke: '#d8d0be', strokeWidth: 2.0, accent: '#ece4d2', detail: '#cfc7b4', slit: '#f8f4e9', sheen: 'rgba(255,255,255,0.28)' },
+    w: { fill: '#F1E7D0', grad: ['#FBF5E4', '#F1E7D0', '#DECFA9'], stroke: '#241D14', strokeWidth: 3.2, accent: '#241D14', detail: '#7A6A52', slit: '#241D14', sheen: 'rgba(255,255,255,0)', shade: 'rgba(122,96,58,0.16)' },
+    b: { fill: '#3C3C3A', grad: ['#555552', '#3C3C3A', '#262624'], stroke: '#E4D8BC', strokeWidth: 1.7, accent: '#F1E7D0', detail: '#CFC4AA', slit: '#F1E7D0', sheen: 'rgba(255,255,255,0.20)', shade: 'rgba(0,0,0,0.28)' },
   },
   andalus: {
     w: { fill: '#f8ecd4', grad: ['#fff6e2', '#f8ecd4', '#e0c69c'], stroke: '#3d1e10', strokeWidth: 3.4, accent: '#b85c38', detail: '#9c4a2f', slit: '#7c3319', sheen: 'rgba(255,255,255,0)' },
@@ -119,6 +129,9 @@ function line(p: Palette, d: string, width = 2.4): string {
 }
 function sheen(p: Palette, d: string, width = 3.2): string {
   return `<path fill="none" stroke="${p.sheen}" stroke-width="${width}" stroke-linecap="round" d="${d}"/>`;
+}
+function shade(p: Palette, d: string): string {
+  return p.shade ? `<path fill="${p.shade}" d="${d}"/>` : '';
 }
 function shadow(hw: number): string {
   return `<ellipse cx="50" cy="90.6" rx="${hw + 2}" ry="3.4" fill="#000000" opacity="0.18"/>`;
@@ -291,17 +304,122 @@ const DRAWERS: Record<PieceSymbol, (set: PieceSetId, p: Palette) => string> = {
   k: king, q: queen, r: rook, b: bishop, n: knight, p: pawn,
 };
 
+/* ---------- default set ('majlis'): simplified bold silhouettes ----------
+ * Original paths drawn for Stage 2 in the spirit of the approved
+ * reference: flat fills, wide flat bases, almost no inner detail, so
+ * every piece is unmistakable at ~40px. NO cross anywhere. */
+
+function majlisBase(p: Palette, hw: number): string {
+  const l = 50 - hw;
+  const r = 50 + hw;
+  return body(p, `M${l} 90 L${r} 90 L${r - 3} 80.5 Q50 77 ${l + 3} 80.5 Z`)
+    + line(p, `M${l + 6} 86 L${r - 6} 86`, 2);
+}
+
+function majlisPawn(p: Palette): string {
+  // Ball on a smooth dome — no collar, no stem.
+  let s = shadow(25);
+  s += body(p, 'M50 43.5 C57.5 43.5 62.5 49 64.5 56 C70.5 61.5 74.5 70.5 75.5 80 L24.5 80 C25.5 70.5 29.5 61.5 35.5 56 C37.5 49 42.5 43.5 50 43.5 Z');
+  s += shade(p, 'M58 47 C63 52 66 58 70 65 C73 70 75 75 75.5 80 L64 80 C63 68 61 56 58 47 Z');
+  s += orb(p, 50, 30, 12.5);
+  s += shade(p, 'M56 20.5 C60.5 24 62.5 29 61.5 34.5 C60.5 39 57.5 42 54 42.8 C57 36.5 57.5 28 56 20.5 Z');
+  s += majlisBase(p, 26);
+  return s;
+}
+
+function majlisRook(p: Palette): string {
+  // Three square merlons on a plain tapered tower.
+  let s = shadow(26);
+  s += body(p, 'M31 80 L34 43 L66 43 L69 80 Z');
+  s += shade(p, 'M58 43 L66 43 L69 80 L59 80 C58.5 68 58.2 55 58 43 Z');
+  s += body(p, 'M27 45 L27 22 L38 22 L38 31.5 L45 31.5 L45 22 L55 22 L55 31.5 L62 31.5 L62 22 L73 22 L73 45 Q50 49 27 45 Z');
+  s += line(p, 'M35 56 L65 56', 2.2);
+  s += majlisBase(p, 27);
+  return s;
+}
+
+function majlisKnight(p: Palette): string {
+  // Clean horse profile facing left: one ear, long face, arched neck,
+  // a single mane curve. No scallops, no jaw clutter.
+  const head = 'M22 47 '
+    + 'C23 41.5 27.5 36.5 33 32.5 '   // muzzle up the face
+    + 'L40 19 L42.5 11.5 L48.5 19.5 ' // forehead + single ear
+    + 'C59 23 67 32 70 44 '           // crest
+    + 'C72 56 72.5 68 72.5 80 '       // back of neck
+    + 'L28.5 80 '
+    + 'C29.5 71 32 63.5 37.5 57.5 '   // chest to jaw
+    + 'C31.5 56.5 26 54.5 23.5 52 '   // jaw underside
+    + 'C22 50.5 21.6 48.8 22 47 Z';   // muzzle front
+  let s = shadow(26);
+  s += body(p, head);
+  s += shade(p, 'M57 27 C64 33 68 42 69.5 53 C70.5 62 71 71 71.2 80 L60 80 C61 62 60 43 57 27 Z');
+  s += line(p, 'M53 25.5 C59.5 33 62.5 43 61.5 55', 2.6);
+  s += `<circle cx="40.5" cy="29.5" r="3" fill="${p.detail}"/>`;
+  s += `<circle cx="27" cy="44.5" r="1.9" fill="${p.detail}"/>`;
+  s += majlisBase(p, 27.5);
+  return s;
+}
+
+function majlisBishop(p: Palette): string {
+  // Round mitre bulb, small top ball, one curved slit, short stem,
+  // and the widest flat base of the set (raised centre, like the
+  // reference). NO cross.
+  let s = shadow(33);
+  s += body(p, 'M41 62 L59 62 L63 77 L37 77 Z');
+  s += body(p, 'M50 17.5 C59.5 25.5 65.5 34.5 65.5 44.5 C65.5 55 58.5 62.5 50 62.5 C41.5 62.5 34.5 55 34.5 44.5 C34.5 34.5 40.5 25.5 50 17.5 Z');
+  s += shade(p, 'M57 26 C62 32 64.5 39 64 46 C63.5 53 59.5 58.5 54.5 60.5 C57.5 49 57.8 37 57 26 Z');
+  s += orb(p, 50, 12.5, 4.6);
+  s += `<path fill="none" stroke="${p.slit}" stroke-width="6" stroke-linecap="round" d="M42.5 33.5 Q51 41 56.5 51.5"/>`;
+  s += body(p, 'M15 90 L85 90 L82 80.5 L63.5 80.5 Q50 73.5 36.5 80.5 L18 80.5 Z');
+  return s;
+}
+
+function majlisQueen(p: Palette): string {
+  // Five-point coronet, an orb on every point, plain bell body.
+  let s = shadow(27);
+  s += body(p, 'M36.5 65 C34.5 70.5 31 75.5 28 80 L72 80 C69 75.5 65.5 70.5 63.5 65 Z');
+  s += body(p, 'M27.5 65.5 C26.5 53.5 24.5 41 23 30.5 L35 46.5 L39 26.5 L46 44.5 L50 24.5 L54 44.5 L61 26.5 L65 46.5 L77 30.5 C75.5 41 73.5 53.5 72.5 65.5 Q50 70.5 27.5 65.5 Z');
+  s += shade(p, 'M63 38 L65 46.5 L77 30.5 C75.5 41 73.5 53.5 72.5 65.5 Q64 67.5 58 67.8 C60 57 61.5 47 63 38 Z');
+  const tips: [number, number][] = [[23, 26.5], [39, 22.5], [50, 20.5], [61, 22.5], [77, 26.5]];
+  for (const [cx, cy] of tips) s += orb(p, cx, cy, 4.3);
+  s += line(p, 'M33 58.5 Q50 62.5 67 58.5', 2.2);
+  s += majlisBase(p, 28);
+  return s;
+}
+
+function majlisKing(p: Palette): string {
+  // Rounded two-lobed crown with a single orb finial and two small
+  // window dashes. NO cross.
+  let s = shadow(27.5);
+  s += body(p, 'M36 65 C34 70.5 30.5 75.5 27.5 80 L72.5 80 C69.5 75.5 66 70.5 64 65 Z');
+  s += body(p, 'M27 65.5 C23.5 49 27.5 33 37 27.5 C43.5 24 48.5 28.5 50 36 C51.5 28.5 56.5 24 63 27.5 C72.5 33 76.5 49 73 65.5 Q50 70.5 27 65.5 Z');
+  s += shade(p, 'M63 28.5 C71 34.5 74.5 49.5 71.5 64.8 Q64.5 67 58 67.6 C61 54 62 40.5 63 28.5 Z');
+  s += body(p, 'M47.6 35 L47.6 22.5 Q50 20.8 52.4 22.5 L52.4 35 Z');
+  s += orb(p, 50, 15.5, 6);
+  s += `<path fill="none" stroke="${p.detail}" stroke-width="4.4" stroke-linecap="round" d="M35.5 42.5 L41.5 48.5"/>`;
+  s += `<path fill="none" stroke="${p.detail}" stroke-width="4.4" stroke-linecap="round" d="M64.5 42.5 L58.5 48.5"/>`;
+  s += line(p, 'M33 59.5 Q50 63.5 67 59.5', 2.2);
+  s += majlisBase(p, 28.5);
+  return s;
+}
+
+const MAJLIS_DRAWERS: Record<PieceSymbol, (p: Palette) => string> = {
+  k: majlisKing, q: majlisQueen, r: majlisRook, b: majlisBishop, n: majlisKnight, p: majlisPawn,
+};
+
 /**
  * Inline SVG for one piece. viewBox 0 0 100 100, decorative
  * (aria-hidden) — callers provide accessible names around it.
  */
+let gradSeq = 0;
 export function pieceSvg(set: PieceSetId, color: Color, type: PieceSymbol): string {
   const palette = PALETTES[set][color];
-  gradId = `pcg-${set}-${color}`;
+  // Unique per instance: shared IDs break when another board is display:none.
+  gradId = `pcg-${set}-${color}-${++gradSeq}`;
   const [top, mid, bottom] = palette.grad;
   const defs = `<defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">`
     + `<stop offset="0" stop-color="${top}"/><stop offset="0.55" stop-color="${mid}"/>`
     + `<stop offset="1" stop-color="${bottom}"/></linearGradient></defs>`;
   return `<svg class="pc-svg" viewBox="0 0 100 100" aria-hidden="true" focusable="false" `
-    + `data-piece="${color}${type}">${defs}<g transform="translate(50 52) scale(1.07) translate(-50 -52)">${DRAWERS[type](set, palette)}</g></svg>`;
+    + `data-piece="${color}${type}">${defs}<g transform="translate(50 52) scale(1.07) translate(-50 -52)">${set === 'majlis' ? MAJLIS_DRAWERS[type](palette) : DRAWERS[type](set, palette)}</g></svg>`;
 }

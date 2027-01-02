@@ -94,9 +94,10 @@ export interface RoomIdentity {
   id: string;
   name: string;
   country: string | null;
-  /** Rounded rating in this table's category. */
+  /** Rounded UNIFIED overall rating (primary; server-authoritative). */
   rating: number;
   isGuest: boolean;
+  avatarUrl?: string | null;
   /** False only for anonymous spectators (no token). They cannot chat/seat. */
   authenticated: boolean;
 }
@@ -145,9 +146,20 @@ interface PendingPersist {
 }
 
 export interface RatingsPayload {
+  /**
+   * Primary before/after = the UNIFIED overall rating (every rated game,
+   * any time control). This is what clients display.
+   */
   white: { before: number; after: number };
   black: { before: number; after: number };
+  /** Same values as white/black, kept explicit for older clients. */
   overall?: {
+    white: { before: number; after: number };
+    black: { before: number; after: number };
+  };
+  /** Per-time-control detail, for compatibility/detail views only. */
+  category?: {
+    category: string;
     white: { before: number; after: number };
     black: { before: number; after: number };
   };
@@ -273,6 +285,7 @@ export class TableRoom {
       country: identity.country,
       rating: identity.rating,
       isGuest: identity.isGuest,
+      avatarUrl: identity.avatarUrl ?? null,
       connected: !!conn && conn.seat === color,
     };
   }
@@ -838,16 +851,23 @@ export class TableRoom {
     const whiteOverallAfter = tally({ ...newWhiteOverall, wins: whiteOverall.wins, draws: whiteOverall.draws, losses: whiteOverall.losses }, scoreWhite);
     const blackOverallAfter = tally({ ...newBlackOverall, wins: blackOverall.wins, draws: blackOverall.draws, losses: blackOverall.losses }, 1 - scoreWhite);
 
-    record.whiteRatingBefore = whiteDetail.rating;
-    record.whiteRatingAfter = whiteAfter.rating;
-    record.blackRatingBefore = blackDetail.rating;
-    record.blackRatingAfter = blackAfter.rating;
+    // Game record before/after = unified overall (the primary rating);
+    // category movement rides along in the payload for detail views.
+    record.whiteRatingBefore = whiteOverall.rating;
+    record.whiteRatingAfter = whiteOverallAfter.rating;
+    record.blackRatingBefore = blackOverall.rating;
+    record.blackRatingAfter = blackOverallAfter.rating;
     const ratings: RatingsPayload = {
-      white: { before: Math.round(whiteDetail.rating), after: Math.round(whiteAfter.rating) },
-      black: { before: Math.round(blackDetail.rating), after: Math.round(blackAfter.rating) },
+      white: { before: Math.round(whiteOverall.rating), after: Math.round(whiteOverallAfter.rating) },
+      black: { before: Math.round(blackOverall.rating), after: Math.round(blackOverallAfter.rating) },
       overall: {
         white: { before: Math.round(whiteOverall.rating), after: Math.round(whiteOverallAfter.rating) },
         black: { before: Math.round(blackOverall.rating), after: Math.round(blackOverallAfter.rating) },
+      },
+      category: {
+        category,
+        white: { before: Math.round(whiteDetail.rating), after: Math.round(whiteAfter.rating) },
+        black: { before: Math.round(blackDetail.rating), after: Math.round(blackAfter.rating) },
       },
     };
     // Seat ratings follow immediately so a rematch shows fresh numbers.

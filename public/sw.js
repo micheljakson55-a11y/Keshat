@@ -13,12 +13,12 @@
  * land on the next online load and the freshly referenced assets are
  * precached in the background for offline use.
  */
-const VERSION = 'keshat-v14';
+const VERSION = 'keshat-v16';
 const SHELL = [
   '/',
   '/index.html',
   '/manifest.webmanifest',
-  '/icons/icon.svg',
+  '/icons/logo-identity.png',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
   '/icons/icon-maskable-512.png',

@@ -7,23 +7,30 @@ import { pieceSvg, PIECE_SETS, isPieceSetId, type PieceSetId } from './pieces';
 import { openingFor } from './openings';
 import {
   LocalProfileStore, categoryFor,
-  type Profile, type ProfileStore, type GameResult,
+  type Profile, type ProfileStore, type GameResult, type ExperienceLevel,
 } from './profile';
+import { EXPERIENCE_INITIAL_RATING } from '../shared/rating';
 import { playSound, setSoundEnabled, setSoundVolume, unlockAudio } from './sound';
 import { qrCodeSvg } from './qr';
-import { flagHtml, hydrateFlags, pickerCountries, isCountryCode } from './countries';
+import { flagHtml, hydrateFlags } from './countries';
 import {
   TableConnection, ensureGuest, listTables, createTable, getTable, quickMatch,
   inviteUrl, inviteShareText, whatsappShareUrl, syncProfileIfGuest, storedUser,
   storedToken, logout, submitReport, listServerGames,
   hasCompletedOnboarding, markOnboardingComplete, fetchAuthConfig, signInWithGoogle,
-  saveStoredUser,
+  saveStoredUser, storedExperience, saveExperience,
   OnlineError,
   type Seat, type SeatColor, type TableSummary, type TableInfo, type OnlineGame,
   type OnlineChatEntry, type OnlinePlayer, type ConnectionStatus, type ServerGameRecord,
   type AuthConfig,
 } from './online';
 import { VoiceCall, type VoiceSignal, type VoiceState, type VoiceFailure } from './voice';
+import { recommendTables, validateCreateTable, type TableStatus } from './tables-logic';
+import {
+  createNavigation, shouldConfirmLeaveGame,
+  type NavEntry, type NavigationStack,
+} from './navigation';
+import { createInstallManager, type InstallManager } from './install';
 
 /* NOTE: uses chess.js directly for rendering/move generation. Online,
    the server (src/shared core in the table Durable Object) is the only
@@ -35,7 +42,7 @@ type ThemeMode = 'dark' | 'light';
 type Mode = 'bot' | 'local' | 'online';
 type LocalMode = 'bot' | 'local';
 type ColorChoice = 'w' | 'b' | 'random';
-type Tab = 'home' | 'play' | 'tables' | 'settings' | 'game' | 'chat';
+type Tab = 'home' | 'play' | 'learn' | 'tables' | 'settings' | 'game' | 'chat';
 
 interface TcPreset { minutes: number | null; increment: number }
 const TC_PRESETS: TcPreset[] = [
@@ -50,10 +57,6 @@ const TC_PRESETS: TcPreset[] = [
 ];
 
 const PIECE_VALUES: Record<PieceSymbol, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
-const AVATARS = ['♞', '♜', '♝', '♛', '♚', '♟'];
-const AVATAR_PIECE: Record<string, PieceSymbol> = {
-  '♞': 'n', '♜': 'r', '♝': 'b', '♛': 'q', '♚': 'k', '♟': 'p',
-};
 
 interface Settings {
   /** settings schema version; v2 = Andalus default board migration */
@@ -132,7 +135,7 @@ function loadSettings(): Settings {
 function applyTheme(theme: ThemeMode): void {
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', theme === 'light' ? '#f5f2eb' : '#12110f');
+  if (meta) meta.setAttribute('content', theme === 'light' ? '#f5f2eb' : BRAND.themeColor);
 }
 function saveSettings(): void {
   try {
@@ -198,7 +201,7 @@ let activeTab: Tab = (() => {
     if (qa === 'home') return 'home';
     if (qa) return 'game';
     const tab = q.get('tab');
-    return tab === 'play' || tab === 'tables' || tab === 'settings' || tab === 'game' || tab === 'chat'
+    return tab === 'play' || tab === 'learn' || tab === 'tables' || tab === 'settings' || tab === 'game' || tab === 'chat'
       ? tab : 'home'; // opening the link lands on a respectable home page
   } catch { return 'home'; }
 })();
@@ -309,6 +312,70 @@ function fmtNum(n: number): string {
     ? String(n).replace(/\d/g, (d) => '٠١٢٣٤٥٦٧٨٩'[Number(d)])
     : String(n);
 }
+/* ---- unified rating / automatic flag / default avatar ---- */
+/** The one displayed rating: online overall when known, else local overall. */
+function myOverallRating(): number {
+  const ou = storedUser();
+  if (ou) {
+    if (typeof ou.rating === 'number') return ou.rating;
+    if (typeof ou.ratings?.overall === 'number') return ou.ratings.overall;
+  }
+  return profile?.overall.rating ?? 1500;
+}
+/** Automatic flag from the server only — local profile country is not trusted. */
+function myCountry(): string {
+  return storedUser()?.country ?? '';
+}
+function currentExperience(): ExperienceLevel | null {
+  return profile?.experience ?? storedExperience();
+}
+/**
+ * Everyone gets the default Keshat avatar; a Google photo (avatarUrl)
+ * replaces it when present. No avatar picker anymore.
+ */
+function defaultAvatarHtml(avatarUrl?: string | null): string {
+  const src = avatarUrl && /^https:\/\//.test(avatarUrl) ? avatarUrl : '/icons/logo-identity.png';
+  return `<span class="default-avatar" aria-hidden="true"><img src="${esc(src)}" alt="" referrerpolicy="no-referrer" /></span>`;
+}
+function myAvatarHtml(): string {
+  return defaultAvatarHtml(storedUser()?.avatarUrl);
+}
+const EXPERIENCE_OPTIONS: { value: ExperienceLevel; titleKey: 'expBeginner' | 'expIntermediate' | 'expAdvanced'; descKey: 'expBeginnerDesc' | 'expIntermediateDesc' | 'expAdvancedDesc' }[] = [
+  { value: 'beginner', titleKey: 'expBeginner', descKey: 'expBeginnerDesc' },
+  { value: 'intermediate', titleKey: 'expIntermediate', descKey: 'expIntermediateDesc' },
+  { value: 'advanced', titleKey: 'expAdvanced', descKey: 'expAdvancedDesc' },
+];
+function expOptionsHtml(selected: ExperienceLevel): string {
+  return `<div class="field"><label>${esc(L('expTitle'))}</label>
+    <div class="exp-options" role="group" aria-label="${esc(L('expTitle'))}">
+      ${EXPERIENCE_OPTIONS.map((o) => `
+      <button type="button" class="exp-option ${o.value === selected ? 'active' : ''}"
+              data-exp="${o.value}" aria-pressed="${o.value === selected}">
+        <span class="exp-title">${esc(L(o.titleKey))}</span>
+        <span class="exp-desc">${esc(L(o.descKey))}</span>
+        <span class="exp-desc">${esc(L('expStartingRating'))} ${fmtNum(EXPERIENCE_INITIAL_RATING[o.value])}</span>
+      </button>`).join('')}
+    </div>
+    <p class="field-note">${esc(L('expNote'))}</p>
+  </div>`;
+}
+function wireExpOptions(root: HTMLElement, onPick: (exp: ExperienceLevel) => void): void {
+  root.querySelectorAll<HTMLButtonElement>('[data-exp]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const exp = b.dataset.exp as ExperienceLevel;
+      root.querySelectorAll<HTMLButtonElement>('[data-exp]').forEach((x) => {
+        const active = x.dataset.exp === exp;
+        x.classList.toggle('active', active);
+        x.setAttribute('aria-pressed', String(active));
+      });
+      onPick(exp);
+    });
+  });
+}
+async function saveChosenExperience(exp: ExperienceLevel): Promise<void> {
+  saveExperience(exp);
+  profile = await store.updateExperience(exp);
+}
 function botDisplayName(): string {
   const lvl = gameLevel === 'easy' ? L('easy') : gameLevel === 'medium' ? L('medium') : L('hard');
   return `${L('botName')} (${lvl})`;
@@ -388,6 +455,8 @@ const ICONS: Record<string, string> = {
   home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5M6.5 9.5V20h11V9.5"/></svg>',
   play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>',
   takeback: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 6 4.5 10l4 4"/><path d="M4.5 10H14a5.5 5.5 0 0 1 0 11h-3"/></svg>',
+  learn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 18V5.5M20 18H6.5A2.5 2.5 0 0 0 4 20.5"/></svg>',
+  download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7.5 11 12 15.5 16.5 11M5 20h14"/></svg>',
   globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg>',
 };
 
@@ -404,10 +473,11 @@ function buildApp(): void {
   <div class="wrap">
     <header class="top">
       <div class="brand">
-        <div class="mark" aria-hidden="true">${svgPiece('w', 'n')}</div>
+        <div class="mark" aria-hidden="true"><img src="/icons/logo-identity.png" alt="" width="25" height="40" /></div>
         <h1>${esc(L('appName'))}</h1>
       </div>
       <div class="top-actions">
+        <button id="install-btn" class="install-btn" hidden>${ICONS.download}<span>${esc(L('installApp'))}</span></button>
         <button class="icon-btn" id="btn-invite-top" aria-label="${esc(L('invite'))}" title="${esc(L('invite'))}">${ICONS.invite}</button>
       </div>
     </header>
@@ -469,8 +539,8 @@ function buildApp(): void {
     </div>
     <button class="btn zen-exit" id="btn-zen-exit" ${zenMode ? '' : 'hidden'}>${esc(L('zenExit'))}</button>
     <nav class="bottom-nav" aria-label="${esc(L('appName'))}">
-      ${(['home', 'play', 'tables', 'settings'] as Tab[]).map((tab) =>
-        `<button data-tab="${tab}" class="${tab === activeTab ? 'active' : ''}" aria-current="${tab === activeTab}">${ICONS[tab === 'home' ? 'home' : tab === 'play' ? 'play' : tab === 'tables' ? 'tables' : 'gear']}<span>${esc(L(tab as 'home' | 'play' | 'tables' | 'settings'))}</span></button>`).join('')}
+      ${(['home', 'play', 'learn', 'tables', 'settings'] as Tab[]).map((tab) =>
+        `<button data-tab="${tab}" class="${tab === activeTab ? 'active' : ''}" aria-current="${tab === activeTab}">${ICONS[tab === 'home' ? 'home' : tab === 'play' ? 'play' : tab === 'learn' ? 'learn' : tab === 'tables' ? 'tables' : 'gear']}<span>${esc(L(tab as 'home' | 'play' | 'learn' | 'tables' | 'settings'))}</span></button>`).join('')}
     </nav>
   </div>`;
 
@@ -502,6 +572,8 @@ function buildApp(): void {
     setZen(false);
   });
   $('#btn-invite-top').addEventListener('click', () => void invite());
+  document.querySelector('#install-btn')?.addEventListener('click', () => void onInstallButton());
+  renderInstallButton();
   $('#btn-voice').addEventListener('click', () => onVoiceButton());
   $('#btn-chat').addEventListener('click', () => goTab('chat'));
   $('#btn-resign').addEventListener('click', () => void requestResign());
@@ -1011,8 +1083,7 @@ function showResultDialog(): void {
   const delta = ratingDelta ? ratingDelta.after - ratingDelta.before : null;
   const ratingHtml = gameMode === 'bot' || (gameMode === 'online' && ratingDelta) ? `
     <div class="result-rating" id="result-rating">
-      <span class="rr-num" id="rr-num">${fmtNum(ratingDelta?.after
-        ?? profile?.ratings[categoryFor(gameTc.minutes)].rating ?? 1500)}</span>
+      <span class="rr-num" id="rr-num">${fmtNum(ratingDelta?.after ?? myOverallRating())}</span>
       <span class="rr-delta ${delta === null ? '' : delta > 0 ? 'up' : delta < 0 ? 'down' : ''}" id="rr-delta" dir="ltr">${
         delta === null ? '' : `${delta > 0 ? '+' : delta < 0 ? '−' : ''}${fmtNum(Math.abs(delta))}`}</span>
       <div class="rr-label">${esc(L('eloLabel'))}</div>
@@ -1281,11 +1352,6 @@ function capturedBy(color: Color): { pieces: PieceSymbol[]; enemy: Color; materi
   return { pieces, enemy, material };
 }
 
-function avatarHtml(av: string, color: Color): string {
-  const piece = AVATAR_PIECE[av];
-  return piece ? svgPiece(color, piece) : esc(av);
-}
-
 interface PlayerBarInfo {
   name: string; avatarHtml: string; rating: number | null; country: string;
   connected: boolean | null; speaking: boolean;
@@ -1298,13 +1364,13 @@ function playerInfo(color: Color): PlayerBarInfo {
       : mySeatColor() !== null && online.speakingRemote;
     if (!seat) {
       return {
-        name: L('waiting'), avatarHtml: svgPiece(color, 'k'),
+        name: L('waiting'), avatarHtml: defaultAvatarHtml(),
         rating: null, country: '', connected: null, speaking: false,
       };
     }
     return {
       name: seat.name,
-      avatarHtml: mine ? avatarHtml(profile?.avatar ?? '♞', color) : svgPiece(color, 'n'),
+      avatarHtml: mine ? myAvatarHtml() : defaultAvatarHtml(seat.avatarUrl),
       rating: typeof seat.rating === 'number' ? seat.rating : null,
       country: seat.country ?? '',
       connected: seat.connected !== false,
@@ -1314,7 +1380,7 @@ function playerInfo(color: Color): PlayerBarInfo {
   if (gameMode === 'local') {
     return {
       name: color === 'w' ? L('playerWhite') : L('playerBlack'),
-      avatarHtml: svgPiece(color, 'k'),
+      avatarHtml: defaultAvatarHtml(),
       rating: null,
       country: '',
       connected: null, speaking: false,
@@ -1323,14 +1389,14 @@ function playerInfo(color: Color): PlayerBarInfo {
   if (color === humanColor) {
     return {
       name: displayName(),
-      avatarHtml: avatarHtml(profile?.avatar ?? '♞', color),
-      rating: profile ? profile.ratings[categoryFor(gameTc.minutes)].rating : null,
-      country: profile?.country ?? '',
+      avatarHtml: myAvatarHtml(),
+      rating: myOverallRating(),
+      country: myCountry(),
       connected: null, speaking: false,
     };
   }
   return {
-    name: L('botName'), avatarHtml: svgPiece(color, 'n'),
+    name: L('botName'), avatarHtml: defaultAvatarHtml(),
     rating: BOT_RATINGS[gameLevel], country: '', connected: null, speaking: false,
   };
 }
@@ -1569,8 +1635,8 @@ async function shareGameCard(): Promise<void> {
   const ctx = canvas.getContext('2d');
   if (!ctx) { await copyPgn(); return; }
   const grad = ctx.createLinearGradient(0, 0, 0, H);
-  grad.addColorStop(0, '#262421');
-  grad.addColorStop(1, '#161512');
+  grad.addColorStop(0, BRAND.themeColor);
+  grad.addColorStop(1, BRAND.themeColor);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, W, H);
   ctx.strokeStyle = '#c9a24b';
@@ -1696,9 +1762,15 @@ function loadGoogleIdentityScript(): Promise<boolean> {
   return googleScriptPromise;
 }
 
-function handleGoogleCredential(credential: string, onDone?: () => void): void {
-  void signInWithGoogle(credential)
-    .then((res) => {
+function handleGoogleCredential(
+  credential: string,
+  onDone?: () => void,
+  experience?: ExperienceLevel | null,
+): void {
+  void signInWithGoogle(credential, experience ?? currentExperience())
+    .then(async (res) => {
+      const exp = experience ?? currentExperience();
+      if (exp) await saveChosenExperience(exp);
       if (profile && res.user.name && res.user.name !== profile.name) {
         void store.updateName(res.user.name).then((u) => { profile = u; renderBars(); });
       }
@@ -1723,6 +1795,7 @@ async function mountGoogleButton(
   container: HTMLElement,
   noteEl: HTMLElement | null,
   onSignedIn?: () => void,
+  getExperience?: () => ExperienceLevel | null,
 ): Promise<void> {
   const cfg = await getAuthConfig();
   if (!container.isConnected) return;
@@ -1760,7 +1833,7 @@ async function mountGoogleButton(
   gis.initialize({
     client_id: cfg.googleClientId,
     callback: (resp) => {
-      if (resp?.credential) handleGoogleCredential(resp.credential, onSignedIn);
+      if (resp?.credential) handleGoogleCredential(resp.credential, onSignedIn, getExperience?.());
       else toast(L('googleCancelled'));
     },
     cancel_on_tap_outside: true,
@@ -1918,15 +1991,17 @@ async function invite(): Promise<void> {
 
 function showOnboardingModal(): void {
   if (document.querySelector('.onboard-back')) return;
+  let chosenExp: ExperienceLevel = currentExperience() ?? 'beginner';
   const back = document.createElement('div');
   back.className = 'onboard-back';
   back.innerHTML = `
     <div class="onboard-card" role="dialog" aria-modal="true" aria-labelledby="ob-title">
       <div class="onboard-head">
-        <div class="onboard-mark" aria-hidden="true">${pieceSvg(settings.pieceSet, 'w', 'k')}</div>
+        <div class="onboard-mark" aria-hidden="true"><img src="/icons/logo-identity.png" alt="" width="30" height="48" /></div>
         <h2 id="ob-title">${esc(L('welcomeTitle'))}</h2>
         <p>${esc(L('welcomeSub'))}</p>
       </div>
+      <div id="ob-exp">${expOptionsHtml(chosenExp)}</div>
       <div class="onboard-google-slot" id="ob-google-slot"></div>
       <div class="onboard-google-note" id="ob-google-note" hidden></div>
       <div class="onboard-divider"><span>${esc(settings.lang === 'ar' ? 'أو' : 'or')}</span></div>
@@ -1940,9 +2015,10 @@ function showOnboardingModal(): void {
     </div>`;
   document.body.appendChild(back);
 
+  wireExpOptions(back, (exp) => { chosenExp = exp; });
   const slot = back.querySelector<HTMLElement>('#ob-google-slot');
   const note = back.querySelector<HTMLElement>('#ob-google-note');
-  if (slot) void mountGoogleButton(slot, note, () => back.remove());
+  if (slot) void mountGoogleButton(slot, note, () => back.remove(), () => chosenExp);
 
   const form = back.querySelector<HTMLFormElement>('#ob-guest-form');
   const input = back.querySelector<HTMLInputElement>('#ob-guest-name');
@@ -1950,19 +2026,19 @@ function showOnboardingModal(): void {
     e.preventDefault();
     const raw = (input?.value ?? '').trim();
     markOnboardingComplete();
-    if (raw) {
-      void store.updateName(raw).then((updated) => {
-        profile = updated;
-        renderBars();
-        renderTab();
-      });
-    }
+    void (async () => {
+      await saveChosenExperience(chosenExp);
+      if (raw) profile = await store.updateName(raw);
+      renderBars();
+      renderTab();
+    })();
     back.remove();
   });
 }
 
 function promptInviteGuestName(): Promise<void> {
   return new Promise<void>((resolve) => {
+    let chosenExp: ExperienceLevel = currentExperience() ?? 'beginner';
     const back = document.createElement('div');
     back.className = 'onboard-back';
     back.innerHTML = `
@@ -1975,27 +2051,25 @@ function promptInviteGuestName(): Promise<void> {
         <form class="onboard-guest" id="inv-guest-form">
           <input id="inv-guest-name" type="text" maxlength="40" dir="auto" autocomplete="nickname"
                  placeholder="${esc(L('guestNamePlaceholder'))}">
+          <div id="inv-exp">${expOptionsHtml(chosenExp)}</div>
           <button type="submit" class="btn primary play-now">${esc(L('inviteJoinBtn'))}</button>
         </form>
       </div>`;
     document.body.appendChild(back);
+    wireExpOptions(back, (exp) => { chosenExp = exp; });
     const input = back.querySelector<HTMLInputElement>('#inv-guest-name');
     const form = back.querySelector<HTMLFormElement>('#inv-guest-form');
     form?.addEventListener('submit', (e) => {
       e.preventDefault();
       const raw = (input?.value ?? '').trim();
       markOnboardingComplete();
-      if (raw) {
-        void store.updateName(raw).then((updated) => {
-          profile = updated;
-          renderBars();
-          back.remove();
-          resolve();
-        });
-      } else {
+      void (async () => {
+        await saveChosenExperience(chosenExp);
+        if (raw) profile = await store.updateName(raw);
+        renderBars();
         back.remove();
         resolve();
-      }
+      })();
     });
   });
 }
@@ -2183,22 +2257,22 @@ function applyRatingsDelta(ratings: unknown): void {
   const mine = online.mySeat;
   if (mine !== 'white' && mine !== 'black') return;
   const map = ratings as Record<string, unknown>;
-  const overall = (map.overall && typeof map.overall === 'object'
+  // Ratings payload white/black IS the unified overall rating.
+  const direct = map[mine] as { before: number; after: number } | undefined;
+  const nested = (map.overall && typeof map.overall === 'object'
     ? (map.overall as Record<string, { before: number; after: number } | undefined>)[mine]
     : undefined);
-  const category = map[mine] as { before: number; after: number } | undefined;
-  const entry = (overall && typeof overall.before === 'number' && typeof overall.after === 'number')
-    ? overall
-    : category;
+  const entry = (direct && typeof direct.before === 'number' && typeof direct.after === 'number')
+    ? direct
+    : nested;
   if (!entry || typeof entry.before !== 'number' || typeof entry.after !== 'number') return;
   ratingDelta = { before: entry.before, after: entry.after };
   // Keep cached unified online rating fresh immediately
-  if (overall && typeof overall.after === 'number') {
-    const cached = storedUser();
-    if (cached) {
-      cached.ratings = { ...cached.ratings, overall: overall.after };
-      saveStoredUser(cached);
-    }
+  const cached = storedUser();
+  if (cached) {
+    cached.rating = entry.after;
+    cached.ratings = { ...cached.ratings, overall: entry.after };
+    saveStoredUser(cached);
   }
   const numEl = document.querySelector<HTMLElement>('#rr-num');
   const deltaEl = document.querySelector<HTMLElement>('#rr-delta');
@@ -2598,17 +2672,8 @@ function doOnlineMove(from: Square, to: Square, promotion?: PieceSymbol): void {
   renderAll();
 }
 
-function setTableUrlParam(code: string | null): void {
-  try {
-    const url = new URL(window.location.href);
-    if (code) url.searchParams.set('table', code);
-    else url.searchParams.delete('table');
-    window.history.replaceState(null, '', url.toString());
-  } catch { /* URL API unavailable — refresh-rejoin just won't happen */ }
-}
-
 async function ensureOnlineGuest() {
-  return ensureGuest(displayName(), profile?.country ?? '');
+  return ensureGuest(displayName(), currentExperience());
 }
 
 /**
@@ -2665,8 +2730,7 @@ async function joinOnlineTable(code: string, desired: Seat | 'auto'): Promise<vo
   clearSelection();
   clearPremove();
   closeResultDialog();
-  setTableUrlParam(cleanCode);
-  showGame();
+  showGame(); // pushes the game entry with ?table=CODE
   renderBoard(true);
   renderAll();
   window.scrollTo({ top: 0 });
@@ -2744,30 +2808,37 @@ function leaveOnlineTable(startBot: boolean): void {
   stopVoiceOn(state);
   state.conn?.close();
   onlineChat.length = 0;
-  setTableUrlParam(null);
   gameMode = settings.mode;
+  // Drop ?table=CODE from the URL so a refresh does not rejoin.
+  if (nav && (nav.current().view === 'game' || nav.current().view === 'chat')) {
+    nav.replace({ view: nav.current().view, tableCode: null });
+  }
   if (startBot) {
     startGame();
     toast(L('localGameNote'));
   }
 }
 
-async function createOnlineTable(): Promise<void> {
+async function createOnlineTable(input?: {
+  initialMs: number | null; incrementMs: number; rated: boolean;
+  visibility: 'public' | 'private'; seat: SeatColor | 'random';
+}): Promise<void> {
   if (tablesUi.busy) return;
   tablesUi.busy = true;
   renderTab();
   try {
     await ensureOnlineGuest();
     const preset = TC_PRESETS[tableForm.tcIndex];
-    const { code, table } = await createTable({
+    const chosen = input ?? {
       initialMs: preset.minutes === null ? null : preset.minutes * 60_000,
       incrementMs: preset.increment * 1000,
       rated: preset.minutes === null ? false : tableForm.rated,
       visibility: tableForm.visibility,
       seat: tableForm.seat,
-    });
+    };
+    const { code, table } = await createTable(chosen);
     toast(L('createTableNote'));
-    await joinOnlineTable(code, table.seat ?? (tableForm.seat === 'random' ? 'auto' : tableForm.seat));
+    await joinOnlineTable(code, table.seat ?? (chosen.seat === 'random' ? 'auto' : chosen.seat));
   } catch (err) {
     toast(err instanceof OnlineError && err.offline ? L('onlineOffline') : L('onlineErrorGeneric'));
   } finally {
@@ -3164,41 +3235,37 @@ function applySettingChange(restartIfIdle = true): void {
 
 function renderHomeTab(body: HTMLElement): void {
   const p = profile;
-  const cats = ['bullet', 'blitz', 'rapid', 'classical'] as const;
-  const totals = p ? cats.reduce((acc, c) => ({
-    games: acc.games + p.ratings[c].games,
-    wins: acc.wins + p.ratings[c].wins,
-    draws: acc.draws + p.ratings[c].draws,
-    losses: acc.losses + p.ratings[c].losses,
-  }), { games: 0, wins: 0, draws: 0, losses: 0 }) : { games: 0, wins: 0, draws: 0, losses: 0 };
-  const onlineUser = storedUser();
-  const onlineOverall = typeof onlineUser?.ratings.overall === 'number' ? onlineUser.ratings.overall : 1500;
-  const mainRating = onlineUser ? onlineOverall : (p ? p.ratings[categoryFor(gameTc.minutes)].rating : 1500);
-  const mainRatingLabel = onlineUser ? L('onlineRatingLabel') : L('eloLabel');
+  const ou = storedUser();
+  const stats = ou && typeof ou.overallGames === 'number' && ou.overallGames > 0
+    ? {
+      games: ou.overallGames,
+      wins: ou.overallWins ?? 0,
+      draws: ou.overallDraws ?? 0,
+      losses: ou.overallLosses ?? 0,
+    }
+    : p
+      ? { games: p.overall.games, wins: p.overall.wins, draws: p.overall.draws, losses: p.overall.losses }
+      : { games: 0, wins: 0, draws: 0, losses: 0 };
   const resultLabel = (r: GameResult): string =>
     r === 'win' ? L('resultWin') : r === 'loss' ? L('resultLoss') : L('resultDraw');
   body.innerHTML = `
     <div class="home-chip">
-      <div class="big-avatar" aria-hidden="true">${avatarHtml(p?.avatar ?? '♞', 'w')}</div>
+      <div class="big-avatar" aria-hidden="true">${myAvatarHtml()}</div>
       <div class="home-chip-text">
-        <div class="home-name"><span dir="auto">${esc(displayName())}</span>${flagHtml(p?.country ?? '', settings.lang)}</div>
-        <div class="home-rating">${esc(mainRatingLabel)} ${fmtNum(mainRating)}</div>
+        <div class="home-name"><span dir="auto">${esc(displayName())}</span>${flagHtml(myCountry(), settings.lang)}</div>
+        <div class="home-rating">${esc(L('ratingOverall'))} ${fmtNum(myOverallRating())}</div>
       </div>
     </div>
     <button class="btn primary play-now home-main" id="home-play">${esc(L('playNow'))}</button>
-    <div class="home-actions">
-      <button class="btn" id="home-invite">${esc(L('inviteFriend'))}</button>
-      <button class="btn" id="home-tables">${esc(L('browseTables'))}</button>
-    </div>
     <p class="field-note">${esc(L('guestFullPlay'))}</p>
-    ${totals.games > 0 ? `
+    ${stats.games > 0 ? `
     <div class="section-block">
-      <h3>${esc(L('localBotStatsLabel'))}</h3>
+      <h3>${esc(L('yourStats'))}</h3>
       <div class="home-stats">
-        <div><strong>${fmtNum(totals.games)}</strong><span>${esc(L('games'))}</span></div>
-        <div><strong>${fmtNum(totals.wins)}</strong><span>${esc(L('wins'))}</span></div>
-        <div><strong>${fmtNum(totals.draws)}</strong><span>${esc(L('draws'))}</span></div>
-        <div><strong>${fmtNum(totals.losses)}</strong><span>${esc(L('losses'))}</span></div>
+        <div><strong>${fmtNum(stats.games)}</strong><span>${esc(L('games'))}</span></div>
+        <div><strong>${fmtNum(stats.wins)}</strong><span>${esc(L('wins'))}</span></div>
+        <div><strong>${fmtNum(stats.draws)}</strong><span>${esc(L('draws'))}</span></div>
+        <div><strong>${fmtNum(stats.losses)}</strong><span>${esc(L('losses'))}</span></div>
       </div>
     </div>` : ''}
     <div class="section-block">
@@ -3215,8 +3282,6 @@ function renderHomeTab(body: HTMLElement): void {
           </button>`).join('')}
     </div>`;
   body.querySelector('#home-play')?.addEventListener('click', () => goTab('play'));
-  body.querySelector('#home-invite')?.addEventListener('click', () => void startFriendInvite());
-  body.querySelector('#home-tables')?.addEventListener('click', () => goTab('tables'));
   body.querySelectorAll<HTMLButtonElement>('[data-history]').forEach((b) => {
     b.addEventListener('click', () => {
       const h = profile?.history[Number(b.dataset.history)];
@@ -3274,7 +3339,6 @@ function renderPlayTab(body: HTMLElement): void {
         : playChoice === 'online' ? L('findOpponent')
           : L('startGame'),
     )}</button>
-    <button class="btn" id="btn-browse-tables">${esc(L('browseTables'))}</button>
     <p class="field-note">${esc(L('guestFullPlay'))}</p>`;
 
   body.querySelectorAll<HTMLButtonElement>('[data-play-choice]').forEach((b) => {
@@ -3287,7 +3351,6 @@ function renderPlayTab(body: HTMLElement): void {
       renderTab();
     });
   });
-  body.querySelector('#btn-browse-tables')?.addEventListener('click', () => goTab('tables'));
   body.querySelector('#btn-start-game')?.addEventListener('click', () => {
     if (playChoice === 'friend') {
       void startFriendInvite();
@@ -3454,31 +3517,593 @@ function renderSettingsTab(body: HTMLElement): void {
   });
 }
 
+/* ---------------- learn tab (academy, lazy-loaded) ---------------- */
+type AcademyModule = typeof import('./academy');
+type PuzzleSessionT = ReturnType<AcademyModule['createPuzzleSession']>;
+type PuzzleT = AcademyModule['ACADEMY_PUZZLES'][number];
+type OpeningLessonT = AcademyModule['OPENING_LESSONS'][number];
+type OpeningStateT = ReturnType<AcademyModule['createOpeningState']>;
+type AcademyProgressT = ReturnType<AcademyModule['emptyProgress']>;
+
+let academyMod: AcademyModule | null = null;
+let academyLoading = false;
+let academyError = false;
+const ACADEMY_KEY = 'keshat-academy-v1';
+let academyProgress: AcademyProgressT | null = null;
+let academySolvedIds = new Set<string>();
+let learnView: 'home' | 'puzzle' | 'opening' = 'home';
+let learnBand: string | null = null;
+let learnTheme = 'all';
+let puzzleSession: PuzzleSessionT | null = null;
+let puzzleSelected: Square | null = null;
+let puzzleHintText = '';
+let puzzleHintSquares: string[] = [];
+let puzzleStatusText = '';
+let puzzleRecorded = false;
+let puzzleGaveUp = false;
+let puzzlePendingPromo: { from: Square; to: Square } | null = null;
+let openingLesson: OpeningLessonT | null = null;
+let openingState: OpeningStateT | null = null;
+
+function loadAcademyStore(mod: AcademyModule): void {
+  academyProgress = mod.emptyProgress();
+  academySolvedIds = new Set();
+  try {
+    const raw = localStorage.getItem(ACADEMY_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as {
+      progress?: Partial<AcademyProgressT>; solvedIds?: unknown;
+    };
+    if (parsed.progress && typeof parsed.progress === 'object') {
+      academyProgress = { ...mod.emptyProgress(), ...parsed.progress };
+    }
+    if (Array.isArray(parsed.solvedIds)) {
+      academySolvedIds = new Set(parsed.solvedIds.filter((x): x is string => typeof x === 'string'));
+    }
+  } catch { /* fresh progress */ }
+}
+function saveAcademyStore(): void {
+  try {
+    localStorage.setItem(ACADEMY_KEY, JSON.stringify({
+      progress: academyProgress, solvedIds: [...academySolvedIds],
+    }));
+  } catch { /* private mode */ }
+}
+async function loadAcademy(): Promise<void> {
+  if (academyMod || academyLoading) return;
+  academyLoading = true;
+  academyError = false;
+  try {
+    academyMod = await import('./academy');
+    loadAcademyStore(academyMod);
+  } catch {
+    academyError = true;
+  } finally {
+    academyLoading = false;
+    if (activeTab === 'learn') renderTab();
+  }
+}
+
+const BAND_LABEL_EN: Record<string, string> = {
+  under1000: 'Under 1000', '1000-1399': '1000–1399',
+  '1400-1799': '1400–1799', '1800plus': '1800+',
+};
+function bandLabel(mod: AcademyModule, band: string): string {
+  return settings.lang === 'ar'
+    ? (mod.RATING_BAND_LABEL_AR as Record<string, string>)[band] ?? band
+    : BAND_LABEL_EN[band] ?? band;
+}
+function themeLabel(mod: AcademyModule, theme: string): string {
+  const info = mod.themeInfo(theme);
+  return settings.lang === 'ar' ? info.nameAr : info.nameEn;
+}
+
+/** Small static/clickable board reusing the main board square styling. */
+function miniBoardHtml(
+  fen: string,
+  orient: Color,
+  opts: {
+    selected?: Square | null; lastFrom?: string; lastTo?: string;
+    hintSquares?: string[]; legalTargets?: Square[]; interactive?: boolean;
+  } = {},
+): string {
+  const chess = new Chess(fen);
+  const cells: string[] = [];
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
+      const file = orient === 'w' ? col : 7 - col;
+      const rank = orient === 'w' ? 7 - row : row;
+      const sq = `${'abcdefgh'[file]}${rank + 1}` as Square;
+      const piece = chess.get(sq);
+      const classes = [
+        'sq', (file + rank) % 2 === 1 ? 'light' : 'dark',
+        opts.selected === sq ? 'selected' : '',
+        opts.lastFrom === sq || opts.lastTo === sq ? 'last' : '',
+        opts.hintSquares?.includes(sq) ? 'hint-sq' : '',
+      ].join(' ');
+      const dot = opts.legalTargets?.includes(sq)
+        ? `<span class="dot${piece ? ' capture' : ''}"><i></i></span>` : '';
+      const inner = `${piece ? `<span style="display:block;width:100%;height:100%;pointer-events:none">${svgPiece(piece.color, piece.type)}</span>` : ''}${dot}`;
+      const style = `left:${col * 12.5}%;top:${row * 12.5}%;border:0;padding:0;margin:0;cursor:${opts.interactive ? 'pointer' : 'default'}`;
+      cells.push(opts.interactive
+        ? `<button type="button" class="${classes}" data-sq="${sq}" style="${style}" aria-label="${sq}">${inner}</button>`
+        : `<div class="${classes}" style="${style}">${inner}</div>`);
+    }
+  }
+  return `<div class="puzzle-board"><div class="board style-${settings.style} no-coords" dir="ltr">${cells.join('')}</div></div>`;
+}
+
+function startPuzzle(mod: AcademyModule, puzzle: PuzzleT): void {
+  puzzleSession = mod.createPuzzleSession(puzzle);
+  puzzleSelected = null;
+  puzzleHintText = '';
+  puzzleHintSquares = [];
+  puzzleRecorded = false;
+  puzzleGaveUp = false;
+  puzzlePendingPromo = null;
+  puzzleStatusText = puzzle.playerColor === 'w' ? L('puzzleYourMoveWhite') : L('puzzleYourMoveBlack');
+  learnView = 'puzzle';
+  renderTab();
+}
+function pickPuzzle(mod: AcademyModule, pool: PuzzleT[]): PuzzleT | null {
+  if (pool.length === 0) return null;
+  const unsolved = pool.filter((p) => !academySolvedIds.has(p.id));
+  return (unsolved.length > 0 ? unsolved : pool)[0];
+}
+function dailyPuzzle(mod: AcademyModule): PuzzleT | null {
+  const band = mod.ratingBand(myOverallRating());
+  const pool = mod.puzzlesByBand(band);
+  const unsolved = pool.filter((p) => !academySolvedIds.has(p.id));
+  const source = unsolved.length > 0 ? unsolved : pool;
+  if (source.length === 0) return null;
+  const day = new Date().toISOString().slice(0, 10);
+  let hash = 0;
+  for (const ch of day) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return source[hash % source.length];
+}
+function recordPuzzleOnce(mod: AcademyModule, solved: boolean): void {
+  if (!puzzleSession || puzzleRecorded || !academyProgress) return;
+  puzzleRecorded = true;
+  academyProgress = mod.recordPuzzleResult(academyProgress, puzzleSession.puzzle, {
+    ...mod.sessionOutcome(puzzleSession), solved,
+  });
+  if (solved) academySolvedIds.add(puzzleSession.puzzle.id);
+  saveAcademyStore();
+}
+
+function renderPuzzleView(mod: AcademyModule, body: HTMLElement): void {
+  const session = puzzleSession;
+  if (!session) { learnView = 'home'; renderLearnTab(body); return; }
+  const puzzle = session.puzzle;
+  const finished = session.status === 'solved' || puzzleGaveUp;
+  const legalTargets = puzzleSelected && !finished
+    ? new Chess(session.fen).moves({ square: puzzleSelected, verbose: true }).map((m) => m.to)
+    : [];
+  const explanation = finished ? `
+    <div class="academy-card">
+      <h3>${esc(L('puzzleExplanation'))}</h3>
+      ${mod.explainPuzzleAr(puzzle).map((line) => `<p dir="auto">${esc(line)}</p>`).join('')}
+      ${puzzleGaveUp ? `<p dir="ltr">${esc(mod.remainingSolutionSan(session).join(' '))}</p>` : ''}
+    </div>` : '';
+  body.innerHTML = `
+  <div class="academy">
+    <div class="academy-actions">
+      <button class="btn small" id="learn-back">${esc(L('backToLearn'))}</button>
+    </div>
+    <div class="puzzle-card">
+      <div class="puzzle-meta">
+        <span>${esc(L('puzzleRating'))}: ${fmtNum(puzzle.rating)}</span>
+        <span>${esc(L('puzzleTheme'))}: ${esc(themeLabel(mod, mod.primaryTheme(puzzle)))}</span>
+        <span>${esc(bandLabel(mod, puzzle.band))}</span>
+      </div>
+      <div class="puzzle-status ${session.status === 'solved' ? 'solved' : ''}" role="status">${esc(puzzleStatusText)}</div>
+      ${miniBoardHtml(session.fen, puzzle.playerColor, {
+        selected: puzzleSelected,
+        hintSquares: puzzleHintSquares,
+        legalTargets,
+        interactive: !finished,
+      })}
+      ${puzzlePendingPromo ? `
+      <div class="puzzle-actions" role="group" aria-label="${esc(L('promotion'))}">
+        ${(['q', 'r', 'b', 'n'] as PieceSymbol[]).map((pc) =>
+          `<button class="btn" data-promo="${pc}" aria-label="${esc(pieceName(pc))}">${svgPiece(puzzle.playerColor, pc)}</button>`).join('')}
+      </div>` : ''}
+      ${puzzleHintText ? `<div class="puzzle-hint" dir="auto">${esc(puzzleHintText)}</div>` : ''}
+      <div class="puzzle-actions">
+        ${finished
+          ? `<button class="btn primary" id="puzzle-next">${esc(L('nextPuzzle'))}</button>`
+          : `<button class="btn" id="puzzle-hint-btn">${esc(L('puzzleHintBtn'))} (${fmtNum(Math.min(session.hintsUsed + 1, 4))}/4)</button>
+             <button class="btn" id="puzzle-give-up">${esc(L('puzzleGiveUp'))}</button>`}
+      </div>
+    </div>
+    ${explanation}
+  </div>`;
+
+  body.querySelector('#learn-back')?.addEventListener('click', () => {
+    learnView = 'home';
+    renderTab();
+  });
+  body.querySelector('#puzzle-next')?.addEventListener('click', () => {
+    const band = learnBand ?? puzzle.band;
+    let pool = mod.puzzlesByBand(band as PuzzleT['band'])
+      .filter((p) => p.id !== puzzle.id && (learnTheme === 'all' || p.themes.includes(learnTheme)));
+    let next = pickPuzzle(mod, pool);
+    if (!next) {
+      pool = mod.ACADEMY_PUZZLES.filter((p) => p.id !== puzzle.id);
+      next = pickPuzzle(mod, pool);
+    }
+    if (next) startPuzzle(mod, next);
+  });
+  body.querySelector('#puzzle-hint-btn')?.addEventListener('click', () => {
+    if (!puzzleSession) return;
+    const { session: updated, hint } = mod.requestHint(puzzleSession);
+    puzzleSession = updated;
+    if (hint) {
+      puzzleHintText = hint.textAr;
+      puzzleHintSquares = [hint.fromSquare, hint.toSquare].filter((x): x is string => !!x);
+    }
+    renderTab();
+  });
+  body.querySelector('#puzzle-give-up')?.addEventListener('click', () => {
+    if (!puzzleSession) return;
+    puzzleGaveUp = true;
+    puzzleSelected = null;
+    puzzlePendingPromo = null;
+    puzzleStatusText = L('puzzleGaveUp');
+    recordPuzzleOnce(mod, false);
+    renderTab();
+  });
+  const attempt = (from: Square, to: Square, promo?: PieceSymbol): void => {
+    if (!puzzleSession) return;
+    const outcome = mod.tryPuzzleMove(puzzleSession, `${from}${to}${promo ?? ''}`);
+    puzzleSession = outcome.session;
+    puzzleSelected = null;
+    puzzlePendingPromo = null;
+    if (outcome.result === 'correct') {
+      playSound(outcome.completed ? 'victory' : 'move');
+      puzzleStatusText = outcome.completed ? L('puzzleSolved') : L('puzzleCorrect');
+      puzzleHintText = '';
+      puzzleHintSquares = [];
+      if (outcome.completed) recordPuzzleOnce(mod, true);
+    } else if (outcome.result === 'wrong') {
+      playSound('illegal');
+      puzzleStatusText = L('puzzleWrong');
+    }
+    renderTab();
+  };
+  body.querySelectorAll<HTMLButtonElement>('[data-promo]').forEach((b) => {
+    b.addEventListener('click', () => {
+      if (puzzlePendingPromo) {
+        attempt(puzzlePendingPromo.from, puzzlePendingPromo.to, b.dataset.promo as PieceSymbol);
+      }
+    });
+  });
+  body.querySelectorAll<HTMLButtonElement>('[data-sq]').forEach((b) => {
+    b.addEventListener('click', () => {
+      if (!puzzleSession || puzzleSession.status === 'solved' || puzzleGaveUp) return;
+      const sq = b.dataset.sq as Square;
+      const chess = new Chess(puzzleSession.fen);
+      const piece = chess.get(sq);
+      if (puzzleSelected && sq !== puzzleSelected) {
+        const moving = chess.get(puzzleSelected);
+        const isPromo = moving?.type === 'p' && (sq[1] === '8' || sq[1] === '1');
+        const legal = chess.moves({ square: puzzleSelected, verbose: true })
+          .some((m) => m.to === sq);
+        if (legal && isPromo) {
+          puzzlePendingPromo = { from: puzzleSelected, to: sq };
+          renderTab();
+          return;
+        }
+        if (legal) { attempt(puzzleSelected, sq); return; }
+      }
+      if (piece && piece.color === puzzle.playerColor) {
+        puzzleSelected = puzzleSelected === sq ? null : sq;
+        puzzlePendingPromo = null;
+        playSound('select');
+        renderTab();
+      } else if (puzzleSelected) {
+        attempt(puzzleSelected, sq);
+      }
+    });
+  });
+}
+
+function renderOpeningView(mod: AcademyModule, body: HTMLElement): void {
+  const lesson = openingLesson;
+  if (!lesson || !openingState) { learnView = 'home'; renderLearnTab(body); return; }
+  const step = mod.openingStep(lesson, openingState);
+  const lastFrom = step.lastMove?.uci.slice(0, 2);
+  const lastTo = step.lastMove?.uci.slice(2, 4);
+  const listHtml = (title: string, items: string[]): string => `
+    <div class="academy-card"><h3>${esc(title)}</h3>
+      ${items.map((x) => `<p dir="auto">• ${esc(x)}</p>`).join('')}
+    </div>`;
+  body.innerHTML = `
+  <div class="academy">
+    <div class="academy-actions">
+      <button class="btn small" id="learn-back">${esc(L('backToLearn'))}</button>
+    </div>
+    <div class="opening-card">
+      <h3 class="opening-name"><span dir="auto">${esc(settings.lang === 'ar' ? lesson.nameAr : lesson.nameEn)}</span>
+        <span class="opening-meta" dir="ltr">${esc(lesson.eco)}</span></h3>
+      <p dir="auto">${esc(settings.lang === 'ar' ? lesson.ideaAr : lesson.ideaEn)}</p>
+      <div class="opening-meta">
+        <span>${fmtNum(step.ply)}/${fmtNum(lesson.moves.length)}</span>
+        <span>${fmtNum(mod.openingProgressPercent(lesson, openingState))}%</span>
+      </div>
+      ${miniBoardHtml(step.fen, 'w', { lastFrom, lastTo })}
+      <div class="puzzle-status" role="status" dir="auto">
+        ${step.complete
+          ? esc(L('lessonComplete'))
+          : step.lastMove
+            ? `<span dir="ltr">${esc(step.lastMove.san)}</span> — ${esc(step.lastMove.noteAr)}`
+            : esc(settings.lang === 'ar' ? lesson.ideaAr : lesson.ideaEn)}
+      </div>
+      <div class="opening-moves" dir="ltr">${lesson.moves.map((m, i) =>
+        `<span class="${i < step.ply ? 'cur' : ''}">${i % 2 === 0 ? `${i / 2 + 1}. ` : ''}${esc(m.san)}</span>`).join(' ')}</div>
+      <div class="puzzle-actions">
+        <button class="btn" id="opening-prev" ${step.ply === 0 ? 'disabled' : ''}>${esc(L('prevMove'))}</button>
+        <button class="btn primary" id="opening-next" ${step.complete ? 'disabled' : ''}>
+          ${esc(L('nextMove'))}${step.nextMoveSan ? ` <span dir="ltr">${esc(step.nextMoveSan)}</span>` : ''}
+        </button>
+      </div>
+    </div>
+    <div class="academy-grid">
+      ${listHtml(L('plansWhite'), lesson.plansWhiteAr)}
+      ${listHtml(L('plansBlack'), lesson.plansBlackAr)}
+      ${listHtml(L('commonMistakes'), lesson.commonMistakesAr)}
+    </div>
+    <div class="opening-detail">
+      <h3>${esc(L('recap'))}</h3>
+      <p dir="auto">${esc(lesson.recapAr)}</p>
+    </div>
+  </div>`;
+  body.querySelector('#learn-back')?.addEventListener('click', () => {
+    learnView = 'home';
+    renderTab();
+  });
+  body.querySelector('#opening-prev')?.addEventListener('click', () => {
+    if (openingLesson && openingState) {
+      openingState = mod.openingPrev(openingLesson, openingState);
+      renderTab();
+    }
+  });
+  body.querySelector('#opening-next')?.addEventListener('click', () => {
+    if (openingLesson && openingState) {
+      openingState = mod.openingNext(openingLesson, openingState);
+      playSound('move');
+      renderTab();
+    }
+  });
+}
+
+function renderLearnTab(body: HTMLElement): void {
+  const mod = academyMod;
+  if (!mod) {
+    body.innerHTML = `<div class="academy"><div class="note" role="status">
+      ${esc(academyError ? L('academyError') : L('academyLoading'))}
+      ${academyError ? `<button class="btn small" id="academy-retry">${esc(L('onlineRefresh'))}</button>` : ''}
+    </div></div>`;
+    body.querySelector('#academy-retry')?.addEventListener('click', () => {
+      academyError = false;
+      void loadAcademy();
+      renderTab();
+    });
+    void loadAcademy();
+    return;
+  }
+  if (learnView === 'puzzle' && puzzleSession) { renderPuzzleView(mod, body); return; }
+  if (learnView === 'opening' && openingLesson) { renderOpeningView(mod, body); return; }
+
+  const progress = academyProgress ?? mod.emptyProgress();
+  const band = learnBand ?? mod.ratingBand(myOverallRating());
+  const daily = dailyPuzzle(mod);
+  const themes = mod.academyThemes();
+  body.innerHTML = `
+  <div class="academy">
+    <div class="academy-head">
+      <h2>${esc(L('learn'))}</h2>
+      <p>${esc(L('learnNote'))}</p>
+    </div>
+    <div class="academy-card">
+      <h3>${esc(L('academyProgress'))}</h3>
+      <div class="home-stats">
+        <div><strong>${fmtNum(progress.attempted)}</strong><span>${esc(L('attempted'))}</span></div>
+        <div><strong>${fmtNum(progress.solved)}</strong><span>${esc(L('solvedCount'))}</span></div>
+        <div><strong>${fmtNum(mod.accuracyPercent(progress))}%</strong><span>${esc(L('accuracy'))}</span></div>
+        <div><strong>${fmtNum(academySolvedIds.size)}</strong><span>${esc(L('puzzles'))}</span></div>
+      </div>
+    </div>
+    ${daily ? `
+    <div class="puzzle-card">
+      <h3>${esc(L('dailyPuzzle'))}</h3>
+      <p>${esc(L('dailyPuzzleDesc'))}</p>
+      <div class="puzzle-meta">
+        <span>${esc(L('puzzleRating'))}: ${fmtNum(daily.rating)}</span>
+        <span>${esc(themeLabel(mod, mod.primaryTheme(daily)))}</span>
+        ${academySolvedIds.has(daily.id) ? `<span>✓ ${esc(L('solvedCount'))}</span>` : ''}
+      </div>
+      <div class="academy-actions">
+        <button class="btn primary" id="daily-puzzle">${esc(L('startPuzzle'))}</button>
+      </div>
+    </div>` : ''}
+    <div class="academy-card">
+      <h3>${esc(L('puzzles'))}</h3>
+      <div class="field"><label for="learn-band">${esc(L('puzzleBand'))}</label>
+        <select id="learn-band">
+          ${mod.RATING_BANDS.map((b) =>
+            `<option value="${b}" ${b === band ? 'selected' : ''}>${esc(bandLabel(mod, b))}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field"><label for="learn-theme">${esc(L('puzzleTheme'))}</label>
+        <select id="learn-theme">
+          <option value="all" ${learnTheme === 'all' ? 'selected' : ''}>${esc(L('puzzleThemeAll'))}</option>
+          ${themes.map(({ theme, count }) =>
+            `<option value="${esc(theme)}" ${theme === learnTheme ? 'selected' : ''}>${esc(themeLabel(mod, theme))} (${fmtNum(count)})</option>`).join('')}
+        </select>
+      </div>
+      <div class="academy-actions">
+        <button class="btn primary" id="learn-start-puzzle">${esc(L('startPuzzle'))}</button>
+      </div>
+    </div>
+    <div class="academy-head"><h3>${esc(L('openings'))}</h3></div>
+    <div class="opening-list">
+      ${mod.OPENING_LESSONS.map((lesson) => `
+      <button class="opening-item" data-opening="${esc(lesson.id)}">
+        <span class="opening-name" dir="auto">${esc(settings.lang === 'ar' ? lesson.nameAr : lesson.nameEn)}</span>
+        <span class="opening-meta" dir="ltr">${esc(lesson.eco)} · ${lesson.moves.length}</span>
+      </button>`).join('')}
+    </div>
+  </div>`;
+
+  body.querySelector('#daily-puzzle')?.addEventListener('click', () => {
+    if (daily) startPuzzle(mod, daily);
+  });
+  body.querySelector<HTMLSelectElement>('#learn-band')?.addEventListener('change', (e) => {
+    learnBand = (e.target as HTMLSelectElement).value;
+  });
+  body.querySelector<HTMLSelectElement>('#learn-theme')?.addEventListener('change', (e) => {
+    learnTheme = (e.target as HTMLSelectElement).value;
+  });
+  body.querySelector('#learn-start-puzzle')?.addEventListener('click', () => {
+    const chosenBand = (body.querySelector<HTMLSelectElement>('#learn-band')?.value ?? band) as PuzzleT['band'];
+    learnBand = chosenBand;
+    let pool = mod.puzzlesByBand(chosenBand)
+      .filter((p) => learnTheme === 'all' || p.themes.includes(learnTheme));
+    let next = pickPuzzle(mod, pool);
+    if (!next) {
+      pool = learnTheme === 'all' ? [...mod.ACADEMY_PUZZLES] : mod.puzzlesByTheme(learnTheme);
+      next = pickPuzzle(mod, pool);
+    }
+    if (next) startPuzzle(mod, next);
+  });
+  body.querySelectorAll<HTMLButtonElement>('[data-opening]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const lesson = mod.getOpeningById(b.dataset.opening ?? '');
+      if (!lesson) return;
+      openingLesson = lesson;
+      openingState = mod.createOpeningState(lesson);
+      learnView = 'opening';
+      renderTab();
+    });
+  });
+}
+
+function tableStatusLabel(status: TableStatus): string {
+  switch (status) {
+    case 'joinable': return L('tableStatusJoinable');
+    case 'spectatable': return L('tableStatusSpectatable');
+    case 'full': return L('onlineFull');
+    case 'playing': return L('playingNow');
+    case 'finished': return L('onlineFinished');
+    default: return L('tableStatusWaiting');
+  }
+}
+
+/** Create-table modal: TC preset, rated/casual, visibility, seat. */
+function openCreateTableModal(): void {
+  document.querySelector('.create-modal-back')?.remove();
+  const form = { ...tableForm };
+  const back = document.createElement('div');
+  back.className = 'modal-back create-modal-back';
+  document.body.appendChild(back);
+  const close = (): void => back.remove();
+  const render = (error = ''): void => {
+    const preset = TC_PRESETS[form.tcIndex];
+    back.innerHTML = `
+    <div class="create-modal" role="dialog" aria-modal="true" aria-label="${esc(L('createTableTitle'))}">
+      <h2>${esc(L('createTableTitle'))}</h2>
+      <form class="create-form" id="create-table-form">
+        <label for="create-tc">${esc(L('timeControl'))}
+          <select id="create-tc">
+            ${TC_PRESETS.map((tc, i) =>
+              `<option value="${i}" ${i === form.tcIndex ? 'selected' : ''}>${esc(tcLabel(tc))}${tc.increment ? ` (${tc.increment} ${esc(L('increment'))})` : ''}</option>`).join('')}
+          </select>
+        </label>
+        <div class="field"><label>${esc(L('onlineRated'))} / ${esc(L('onlineCasual'))}</label>
+          ${segButtons('create-rated', [
+            { value: 'rated', label: L('onlineRated') },
+            { value: 'casual', label: L('onlineCasual') },
+          ], form.rated ? 'rated' : 'casual')}
+          <p class="field-note">${esc(preset.minutes === null ? L('createErrRatedUntimed') : L('onlineRatedNote'))}</p>
+        </div>
+        <div class="field"><label>${esc(L('onlineVisibility'))}</label>
+          ${segButtons('create-visibility', [
+            { value: 'public', label: L('onlinePublic') },
+            { value: 'private', label: L('onlinePrivate') },
+          ], form.visibility)}
+        </div>
+        <div class="field"><label>${esc(L('onlineColour'))}</label>
+          ${segButtons('create-seat', [
+            { value: 'white', label: L('white') },
+            { value: 'black', label: L('black') },
+            { value: 'random', label: L('random') },
+          ], form.seat)}
+        </div>
+        ${error ? `<p class="field-note" role="alert">${esc(error)}</p>` : ''}
+        <div class="create-actions row">
+          <button type="submit" class="btn primary" ${tablesUi.busy ? 'disabled' : ''}>${esc(L('onlineCreate'))}</button>
+          <button type="button" class="btn" data-create-cancel>${esc(L('cancel'))}</button>
+        </div>
+      </form>
+    </div>`;
+    back.querySelector<HTMLSelectElement>('#create-tc')?.addEventListener('change', (e) => {
+      form.tcIndex = Number((e.target as HTMLSelectElement).value);
+      if (TC_PRESETS[form.tcIndex].minutes === null) form.rated = false;
+      render();
+    });
+    back.querySelectorAll<HTMLButtonElement>('[data-seg]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const value = b.dataset.value as string;
+        if (b.dataset.seg === 'create-rated') form.rated = value === 'rated';
+        else if (b.dataset.seg === 'create-visibility') form.visibility = value as 'public' | 'private';
+        else if (b.dataset.seg === 'create-seat') form.seat = value as SeatColor | 'random';
+        else return;
+        render();
+      });
+    });
+    back.querySelector('[data-create-cancel]')?.addEventListener('click', close);
+    back.querySelector<HTMLFormElement>('#create-table-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const tc = TC_PRESETS[form.tcIndex];
+      const validation = validateCreateTable({
+        initialMs: tc.minutes === null ? null : tc.minutes * 60_000,
+        incrementMs: tc.increment * 1000,
+        rated: form.rated,
+        visibility: form.visibility,
+        seat: form.seat,
+      });
+      if (!validation.ok) {
+        render(validation.errors.some((x) => x.code === 'rated_requires_timed')
+          ? L('createErrRatedUntimed')
+          : L('createErrGeneric'));
+        return;
+      }
+      Object.assign(tableForm, form);
+      close();
+      void createOnlineTable(validation.value);
+    });
+  };
+  back.addEventListener('click', (e) => { if (e.target === back) close(); });
+  render();
+}
+
 function renderTablesTab(body: HTMLElement): void {
-  const seatOccupied = (v: unknown): boolean => !!v;
   const seatName = (v: unknown): string => {
     if (v && typeof v === 'object' && 'name' in (v as Record<string, unknown>)) {
       return String((v as Record<string, unknown>).name);
     }
     return '';
   };
-  const stateBadge = (state: string): string => {
-    const st = state.toLowerCase();
-    if (st === 'playing') return `<span class="badge playing">${esc(L('playingNow'))}</span>`;
-    if (st === 'finished' || st === 'closed') return `<span class="badge">${esc(L('onlineFinished'))}</span>`;
-    return `<span class="badge">${esc(L('waiting'))}</span>`;
-  };
-
   const currentTableHtml = isOnline() && online ? `
     <article class="table-card current-table">
       <div class="tname">${esc(L('tables'))} · <span dir="ltr">${esc(online.code)}</span>
-        ${stateBadge(online.table?.state ?? 'waiting')}
+        <span class="badge">${esc(tableStatusLabel(onlinePlaying() ? 'playing' : 'waiting'))}</span>
         <span class="badge ${online.table?.rated ? 'rated' : ''}">${esc(online.table?.rated ? L('onlineRated') : L('onlineCasual'))}</span>
       </div>
       ${inviteBoxHtml(online.code)}
       <button class="btn small" id="btn-leave-table">${esc(L('onlineLeave'))}</button>
     </article>` : '';
-
   let listHtml = '';
   if (tablesUi.status === 'loading' || tablesUi.status === 'idle') {
     listHtml = `<div class="note" role="status">${esc(L('onlineLoading'))}</div>`;
@@ -3488,60 +4113,49 @@ function renderTablesTab(body: HTMLElement): void {
       <p>${esc(L('onlineOfflineNote'))}</p>
       <button class="btn primary small" id="btn-offline-bot">${esc(L('modeBot'))}</button>
     </div>`;
-  } else if (tablesUi.list.length === 0) {
-    listHtml = `<div class="note">${esc(L('onlineEmpty'))}</div>`;
   } else {
-    listHtml = tablesUi.list.map((tb) => {
-      const st = (tb.state ?? '').toLowerCase();
-      const whiteTaken = seatOccupied(tb.seats?.white);
-      const blackTaken = seatOccupied(tb.seats?.black);
-      const freeSeat = !whiteTaken || !blackTaken;
-      const canSit = st !== 'playing' && st !== 'finished' && st !== 'closed' && freeSeat;
-      const isMine = online?.code === tb.code;
-      const seatsLine = [
-        seatName(tb.seats?.white) || (whiteTaken ? '♔' : '♔ ·'),
-        seatName(tb.seats?.black) || (blackTaken ? '♚' : '♚ ·'),
-      ].join('  ×  ');
-      return `
+    const recommended = recommendTables(tablesUi.list, myOverallRating(), {
+      excludeCodes: online ? [online.code] : [],
+    });
+    if (recommended.length === 0) {
+      listHtml = `<div class="note">${esc(L('onlineEmpty'))}</div>`;
+    } else {
+      listHtml = recommended.map(({ table: tb, status }) => {
+        const seatsLine = [
+          seatName(tb.seats?.white) || (tb.seats?.white ? '♔' : '♔ ·'),
+          seatName(tb.seats?.black) || (tb.seats?.black ? '♚' : '♚ ·'),
+        ].join('  ×  ');
+        return `
       <article class="table-card">
-        <div class="tname">
+        <div class="tname table-host">${defaultAvatarHtml()}
           <span dir="auto">${esc(tb.host?.name ?? L('host'))}</span>${flagHtml(tb.host?.country ?? '', settings.lang)}
-          ${stateBadge(tb.state ?? '')}
+          <span class="badge ${status.status === 'spectatable' || status.status === 'playing' ? 'playing' : ''}">${esc(tableStatusLabel(status.status))}</span>
           <span class="badge ${tb.rated ? 'rated' : ''}">${esc(tb.rated ? L('onlineRated') : L('onlineCasual'))}</span>
         </div>
         <div class="meta">
-          <span>${esc(L('eloLabel'))}: ${fmtNum(tb.host?.rating ?? 1500)}</span>
+          <span>${esc(L('ratingOverall'))}: ${fmtNum(tb.host?.rating ?? 1500)}</span>
           <span dir="ltr">${esc(tcFromMs(tb.timeControl?.initialMs ?? 0, tb.timeControl?.incrementMs ?? 0))}</span>
-          <span dir="auto">${esc(seatsLine)}</span>
+          <span class="table-seats" dir="auto">${esc(seatsLine)}</span>
           <span>${fmtNum(tb.spectators ?? 0)} ${esc(L('spectators'))}</span>
           <span dir="ltr">${esc(tb.code)}</span>
         </div>
         <div class="table-actions">
-          ${canSit
-            ? `<button class="btn primary small" data-join="${esc(tb.code)}" ${isMine ? 'disabled' : ''}>${esc(L('sitAndPlay'))}</button>`
-            : `<span class="badge">${esc(st === 'playing' ? L('playingNow') : L('onlineFull'))}</span>`}
-          <button class="btn small" data-spectate="${esc(tb.code)}" ${isMine ? 'disabled' : ''}>${esc(L('onlineSpectate'))}</button>
+          ${status.canJoin
+            ? `<button class="btn primary small join-btn" data-join="${esc(tb.code)}">${esc(L('sitAndPlay'))}</button>`
+            : status.canSpectate
+              ? `<button class="btn primary small join-btn" data-spectate="${esc(tb.code)}">${esc(L('onlineSpectate'))}</button>`
+              : `<span class="badge">${esc(tableStatusLabel(status.status))}</span>`}
+          ${status.canJoin
+            ? `<button class="btn small" data-spectate="${esc(tb.code)}">${esc(L('onlineSpectate'))}</button>` : ''}
         </div>
       </article>`;
-    }).join('');
+      }).join('');
+    }
   }
-
   body.innerHTML = `
+    <div class="tables-lobby">
     ${currentTableHtml}
-    <div class="field"><label for="online-tc-select">${esc(L('timeControl'))}</label>
-      <select id="online-tc-select">
-        ${TC_PRESETS.map((tc, i) =>
-          `<option value="${i}" ${i === tableForm.tcIndex ? 'selected' : ''}>${esc(tcLabel(tc))}${tc.increment ? ` (${tc.increment} ${esc(L('increment'))})` : ''}</option>`).join('')}
-      </select>
-    </div>
-    <div class="field"><label>${esc(L('onlineRated'))} / ${esc(L('onlineCasual'))}</label>
-      ${segButtons('online-rated', [
-        { value: 'rated', label: L('onlineRated') },
-        { value: 'casual', label: L('onlineCasual') },
-      ], tableForm.rated ? 'rated' : 'casual')}
-    </div>
-    <button class="btn primary play-now" id="btn-quickmatch" ${tablesUi.busy ? 'disabled' : ''}>${esc(L('onlinePlayNow'))}</button>
-    <button class="btn primary" id="btn-create-table" ${tablesUi.busy ? 'disabled' : ''}>${esc(L('createTable'))}</button>
+    <button class="btn primary play-now" id="btn-create-table" ${tablesUi.busy ? 'disabled' : ''}>${esc(L('createTable'))}</button>
     <div class="field"><label for="join-code">${esc(L('onlineJoinCode'))}</label>
       <div class="chat-row">
         <input type="text" id="join-code" dir="ltr" maxlength="32" autocomplete="off"
@@ -3550,13 +4164,12 @@ function renderTablesTab(body: HTMLElement): void {
       </div>
     </div>
     <div class="tables-head">
-      <h3>${esc(L('onlineOpenTables'))}</h3>
+      <h3>${esc(L('recommendedTables'))}</h3>
       <button class="btn small" id="btn-refresh-tables">${esc(L('onlineRefresh'))}</button>
     </div>
-    ${listHtml}`;
-
-  body.querySelector('#btn-quickmatch')?.addEventListener('click', () => void quickOnlineMatch());
-  body.querySelector('#btn-create-table')?.addEventListener('click', () => void createOnlineTable());
+    ${listHtml}
+    </div>`;
+  body.querySelector('#btn-create-table')?.addEventListener('click', () => openCreateTableModal());
   body.querySelector('#btn-refresh-tables')?.addEventListener('click', () => void fetchTables(true));
   body.querySelector('#btn-leave-table')?.addEventListener('click', () => leaveOnlineTable(true));
   body.querySelector('#btn-offline-bot')?.addEventListener('click', () => {
@@ -3564,20 +4177,6 @@ function renderTablesTab(body: HTMLElement): void {
     saveSettings();
     startGame();
     showGame();
-  });
-  body.querySelector<HTMLSelectElement>('#online-tc-select')?.addEventListener('change', (e) => {
-    tableForm.tcIndex = Number((e.target as HTMLSelectElement).value);
-  });
-  body.querySelectorAll<HTMLButtonElement>('[data-seg]').forEach((b) => {
-    b.addEventListener('click', () => {
-      const name = b.dataset.seg;
-      const value = b.dataset.value as string;
-      if (name === 'online-rated') tableForm.rated = value === 'rated';
-      else if (name === 'online-visibility') tableForm.visibility = value as 'public' | 'private';
-      else if (name === 'online-seat') tableForm.seat = value as SeatColor | 'random';
-      else return;
-      renderTab();
-    });
   });
   const codeInput = body.querySelector<HTMLInputElement>('#join-code');
   codeInput?.addEventListener('input', () => { joinCodeDraft = codeInput.value; });
@@ -3607,7 +4206,6 @@ function renderTablesTab(body: HTMLElement): void {
       } else if (el.dataset.banner === 'share') void shareInviteCode(online.code);
     });
   });
-
   // Real list only — fetched on entering the tab, never faked.
   void fetchTables();
 }
@@ -3635,31 +4233,209 @@ function enterTransition(): void {
   void target.offsetWidth; // restart the animation cleanly
   target.classList.add('view-enter');
 }
-function showGame(): void {
+/* ---- navigation (history stack) + install prompt ----
+   navigation.ts owns the browser-history bookkeeping; applyView() is
+   the only place that switches the visible view, and it never pushes.
+   goTab/showGame push an entry and onNavigate applies it, so Back
+   walks chat -> game -> previous section instead of leaving the app.
+   Note: navigation.ts NavView has no 'learn' yet (owned elsewhere);
+   the learn entry is cast through — it works in-stack and in the URL
+   (?tab=learn), only a popstate landing exactly on learn degrades to
+   the previous section until 'learn' is added to NavView. */
+let nav: NavigationStack | null = null;
+let allowLeaveOnce = false;
+let leaveModalOpen = false;
+
+function entryForTab(tab: Tab): NavEntry {
+  const view = tab as NavEntry['view'];
+  return tab === 'game' || tab === 'chat'
+    ? { view, tableCode: online?.code ?? null }
+    : { view, tableCode: null };
+}
+
+function leaveContext() {
+  return {
+    gameActive: isOnline() ? onlinePlaying() : game.history().length > 0,
+    gameOver,
+    isSeated: isOnline() ? mySeatColor() !== null : true,
+    isOnline: isOnline(),
+    movesPlayed: game.history().length,
+  };
+}
+
+function needsLeaveConfirm(target: Tab): boolean {
+  if (activeTab !== 'game' && activeTab !== 'chat') return false;
+  return shouldConfirmLeaveGame(entryForTab(activeTab), entryForTab(target), leaveContext()).confirm;
+}
+
+/** Actually abandon the current game (online table left properly). */
+function abandonCurrentGame(): void {
+  if (isOnline() && online) leaveOnlineTable(true);
+}
+
+function applyView(tab: Tab): void {
+  if (tab === 'game') {
+    sectionScroll.set(activeTab, window.scrollY);
+    activeTab = 'game';
+    syncView();
+    setZen(settings.focus);
+    window.scrollTo({ top: 0 });
+    enterTransition();
+    return;
+  }
+  if (tab === activeTab && tab !== 'chat') { renderTab(); return; }
   sectionScroll.set(activeTab, window.scrollY);
-  activeTab = 'game';
+  activeTab = tab;
+  setZen(false);
   syncView();
-  setZen(settings.focus);
-  window.scrollTo({ top: 0 });
+  renderTab();
   enterTransition();
+  const restore = tab === 'chat' ? 0 : (sectionScroll.get(tab) ?? 0);
+  window.requestAnimationFrame(() => window.scrollTo({ top: restore }));
+  if (tab === 'chat') {
+    window.setTimeout(() => document.querySelector<HTMLInputElement>('#chat-input')?.focus(), 60);
+  }
+}
+
+function navigateTo(tab: Tab): void {
+  if (tab === activeTab && tab !== 'chat') return;
+  if (needsLeaveConfirm(tab)) {
+    if (leaveModalOpen) return;
+    leaveModalOpen = true;
+    void confirmModal(L('leaveGameConfirm'), L('leaveGame'), L('stayInGame')).then((ok) => {
+      leaveModalOpen = false;
+      if (!ok) return;
+      abandonCurrentGame();
+      navigateTo(tab);
+    });
+    return;
+  }
+  if (!nav) { applyView(tab); return; }
+  const pushed = nav.push(entryForTab(tab));
+  if (!pushed) applyView(tab); // duplicate entry: still show the view
+}
+
+function showGame(): void {
+  navigateTo('game');
 }
 /** Legacy name kept for call sites: returning to the board. */
 function closeSheet(): void { showGame(); }
 
 function goTab(tab: Tab): void {
-  if (tab === activeTab && tab !== 'chat') return;
-  sectionScroll.set(activeTab, window.scrollY);
-  activeTab = tab;
-  if (tab !== 'game') setZen(false);
-  syncView();
-  renderTab();
-  enterTransition();
-  // Restore where he left this section (home/play/tables/settings);
-  // game and chat always start clean at the top.
-  const restore = tab === 'game' || tab === 'chat' ? 0 : (sectionScroll.get(tab) ?? 0);
-  window.requestAnimationFrame(() => window.scrollTo({ top: restore }));
-  if (tab === 'chat') {
-    window.setTimeout(() => document.querySelector<HTMLInputElement>('#chat-input')?.focus(), 60);
+  navigateTo(tab);
+}
+
+/**
+ * Sync veto for Back/popstate (navigation.ts confirmLeave): returning
+ * false consumes the Back and stays; we open the confirm modal and,
+ * on yes, set the allow flag and go Back again for real.
+ */
+function confirmLeaveNav(from: NavEntry, to: NavEntry): boolean {
+  if (allowLeaveOnce) { allowLeaveOnce = false; return true; }
+  const decision = shouldConfirmLeaveGame(from, to, leaveContext());
+  if (!decision.confirm) return true;
+  if (!leaveModalOpen) {
+    leaveModalOpen = true;
+    void confirmModal(L('leaveGameConfirm'), L('leaveGame'), L('stayInGame')).then((ok) => {
+      leaveModalOpen = false;
+      if (!ok || !nav) return;
+      abandonCurrentGame();
+      allowLeaveOnce = true;
+      if (!nav.back()) {
+        // No stack entry behind us (e.g. vetoed popstate re-push was
+        // consumed): fall back to applying the target section directly.
+        allowLeaveOnce = false;
+        applyView(to.view as Tab);
+      }
+    });
+  }
+  return false;
+}
+
+function initNavigation(): void {
+  if (nav) return;
+  let tableCode: string | null = null;
+  try {
+    tableCode = new URLSearchParams(window.location.search).get('table');
+  } catch { /* ignore */ }
+  nav = createNavigation(window, {
+    initial: activeTab === 'game' || activeTab === 'chat'
+      ? { view: activeTab, tableCode }
+      : entryForTab(activeTab),
+    onNavigate: (entry) => {
+      const tab = entry.view as Tab;
+      if (tab === 'game' && entry.tableCode && online?.code !== entry.tableCode) {
+        // Back/forward to a table we are not seated at: rejoin it.
+        void joinOnlineTable(entry.tableCode, 'auto');
+        return;
+      }
+      applyView(tab);
+    },
+    confirmLeave: confirmLeaveNav,
+  });
+}
+
+/* ---- install (mobile/tablet only, dismissal persisted) ---- */
+const INSTALL_DISMISSED_KEY = 'keshat-install-dismissed-v1';
+let installManager: InstallManager | null = null;
+
+function installDismissedRecently(): boolean {
+  try {
+    const raw = localStorage.getItem(INSTALL_DISMISSED_KEY);
+    const at = raw ? Number(raw) : NaN;
+    return Number.isFinite(at) && Date.now() - at < 7 * 24 * 60 * 60 * 1000;
+  } catch { return false; }
+}
+function persistInstallDismissal(): void {
+  try { localStorage.setItem(INSTALL_DISMISSED_KEY, String(Date.now())); } catch { /* ignore */ }
+}
+function renderInstallButton(): void {
+  const btn = document.querySelector<HTMLButtonElement>('#install-btn');
+  if (!btn) return;
+  const show = !!installManager
+    && installManager.decision().show
+    && !installManager.isInstalled()
+    && !installDismissedRecently();
+  btn.hidden = !show;
+}
+function initInstall(): void {
+  if (installManager) { renderInstallButton(); return; }
+  installManager = createInstallManager(window, { onChange: () => renderInstallButton() });
+  renderInstallButton();
+}
+async function onInstallButton(): Promise<void> {
+  if (!installManager) return;
+  const decision = installManager.decision();
+  if (decision.kind === 'native-prompt') {
+    const result = await installManager.promptInstall();
+    if (result === 'dismissed') persistInstallDismissal();
+    renderInstallButton();
+    return;
+  }
+  if (decision.kind === 'ios-guide') {
+    const back = document.createElement('div');
+    back.className = 'modal-back';
+    back.innerHTML = `
+      <div class="modal" role="dialog" aria-modal="true" aria-label="${esc(L('installIosTitle'))}">
+        <h2>${esc(L('installIosTitle'))}</h2>
+        <p>${esc(L('installIosSteps'))}</p>
+        <div class="row">
+          <button class="btn primary" data-install-close>${esc(L('close'))}</button>
+          <button class="btn" data-install-later>${esc(L('installLater'))}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(back);
+    const done = (dismiss: boolean): void => {
+      if (dismiss) {
+        installManager?.dismiss();
+        persistInstallDismissal();
+      }
+      back.remove();
+      renderInstallButton();
+    };
+    back.querySelector('[data-install-close]')?.addEventListener('click', () => done(false));
+    back.querySelector('[data-install-later]')?.addEventListener('click', () => done(true));
+    back.addEventListener('click', (e) => { if (e.target === back) done(true); });
   }
 }
 
@@ -3689,12 +4465,12 @@ function sendChat(text: string): void {
     const msg = clean.slice(0, 500);
     onlineChat.push({
       from: 'me', name: displayName(), text: msg,
-      country: profile?.country ?? '', pending: true,
+      country: myCountry(), pending: true,
     });
     const log = document.querySelector<HTMLElement>('#chat-log[data-online="1"]');
     if (log) {
       log.insertAdjacentHTML('beforeend',
-        `<div class="msg me"><span class="from"><span dir="auto">${esc(displayName())}</span>${flagHtml(profile?.country ?? '', settings.lang)}</span>${esc(msg)}</div>`);
+        `<div class="msg me"><span class="from"><span dir="auto">${esc(displayName())}</span>${flagHtml(myCountry(), settings.lang)}</span>${esc(msg)}</div>`);
       hydrateFlags(log);
       log.scrollTop = log.scrollHeight;
     }
@@ -3842,23 +4618,27 @@ function stopMic(): void {
 function renderProfileTab(body: HTMLElement): void {
   const p = profile;
   if (!p) { body.innerHTML = '<div class="note">…</div>'; return; }
-  const cats = ['bullet', 'blitz', 'rapid', 'classical'] as const;
-  const totals = cats.reduce(
-    (acc, c) => ({
-      games: acc.games + p.ratings[c].games,
-      wins: acc.wins + p.ratings[c].wins,
-      losses: acc.losses + p.ratings[c].losses,
-      draws: acc.draws + p.ratings[c].draws,
-    }),
-    { games: 0, wins: 0, losses: 0, draws: 0 },
-  );
+  const ou0 = storedUser();
+  const totals = ou0 && typeof ou0.overallGames === 'number' && ou0.overallGames > 0
+    ? {
+      games: ou0.overallGames, wins: ou0.overallWins ?? 0,
+      draws: ou0.overallDraws ?? 0, losses: ou0.overallLosses ?? 0,
+    }
+    : {
+      games: p.overall.games, wins: p.overall.wins,
+      draws: p.overall.draws, losses: p.overall.losses,
+    };
+  const expLabel = p.experience
+    ? L(p.experience === 'beginner' ? 'expBeginner' : p.experience === 'intermediate' ? 'expIntermediate' : 'expAdvanced')
+    : '';
   const resultLabel = (r: GameResult): string =>
     r === 'win' ? L('resultWin') : r === 'loss' ? L('resultLoss') : L('resultDraw');
   body.innerHTML = `
     <div class="profile-head">
-      <div class="big-avatar" aria-hidden="true">${avatarHtml(p.avatar, 'w')}</div>
+      <div class="big-avatar" aria-hidden="true">${myAvatarHtml()}</div>
       <div>
-        <h2 dir="auto">${esc(displayName())} ${flagHtml(p.country, settings.lang)}</h2>
+        <h2 dir="auto">${esc(displayName())} ${flagHtml(myCountry(), settings.lang)}</h2>
+        <div class="profile-meta">${esc(L('ratingOverall'))} ${fmtNum(myOverallRating())}${expLabel ? ` · ${esc(expLabel)}` : ''}</div>
         <div class="profile-meta">${totals.games} ${esc(L('games'))} · ${totals.wins} ${esc(L('wins'))} · ${totals.draws} ${esc(L('draws'))} · ${totals.losses} ${esc(L('losses'))}</div>
       </div>
     </div>
@@ -3874,38 +4654,15 @@ function renderProfileTab(body: HTMLElement): void {
         <button class="btn primary" id="btn-save-name">${esc(L('save'))}</button>
       </div>
     </div>
-    <div class="field"><label>${esc(L('avatar'))}</label>
-      <div class="avatar-choices">
-        ${AVATARS.map((a) => `<button class="${a === p.avatar ? 'active' : ''}" data-avatar="${esc(a)}" aria-label="${esc(pieceName(AVATAR_PIECE[a]))}">${avatarHtml(a, 'w')}</button>`).join('')}
-      </div>
+    <div class="field"><label>${esc(L('yourFlag'))} ${flagHtml(myCountry(), settings.lang)}</label>
+      <p class="field-note">${esc(L('flagAutoNote'))}</p>
     </div>
-    <div class="field"><label for="flag-search">${esc(L('yourFlag'))} ${flagHtml(p.country, settings.lang)}</label>
-      <input type="text" id="flag-search" dir="auto" placeholder="${esc(L('flagSearch'))}" autocomplete="off">
-      <div class="flag-list" id="flag-list"></div>
-      <p class="field-note">${esc(L('flagNote'))}</p>
-    </div>
-    ${(() => {
-      const ou = storedUser();
-      const overallVal = typeof ou?.ratings.overall === 'number' ? ou.ratings.overall : 1500;
-      const gCount = typeof ou?.overallGames === 'number' ? ou.overallGames : 0;
-      return `<div class="online-rating-card">
-        <div class="or-meta">
-          <span class="or-label">${esc(L('onlineRatingLabel'))}</span>
-          <span class="or-sub">${esc(L('serverBadge'))}${gCount ? ` · ${fmtNum(gCount)} ${esc(L('games'))}` : ''}</span>
-        </div>
-        <span class="or-value">${fmtNum(overallVal)}</span>
-      </div>`;
-    })()}
-    <div>
-      <h3>${esc(L('categoryRatingsLabel'))} <span class="rating-tag">(${esc(L('localBadge'))})</span></h3>
-      <div class="rating-grid">
-        ${cats.map((c) => `
-          <div class="rating-card">
-            <div class="cat">${esc(L(c))}</div>
-            <div class="num">${fmtNum(p.ratings[c].rating)}</div>
-            <div class="wld">${p.ratings[c].games} ${esc(L('games'))} · ${p.ratings[c].wins}/${p.ratings[c].draws}/${p.ratings[c].losses}</div>
-          </div>`).join('')}
+    <div class="online-rating-card">
+      <div class="or-meta">
+        <span class="or-label">${esc(L('ratingOverall'))}</span>
+        <span class="or-sub">${esc(ou0 ? L('serverBadge') : L('localBadge'))}${totals.games ? ` · ${fmtNum(totals.games)} ${esc(L('games'))} · ${totals.wins}/${totals.draws}/${totals.losses}` : ''}</span>
       </div>
+      <span class="or-value">${fmtNum(myOverallRating())}</span>
     </div>
     <div>
       <h3>${esc(L('history'))} <span class="rating-tag">(${esc(L('localBadge'))})</span></h3>
@@ -3966,63 +4723,22 @@ function renderProfileTab(body: HTMLElement): void {
     const input = body.querySelector<HTMLInputElement>('#name-input');
     void store.updateName(input?.value ?? '').then((updated) => {
       profile = updated;
-      syncProfileIfGuest(updated.name, updated.country);
+      syncProfileIfGuest(updated.name);
       toast(L('saved'));
       renderBars();
       renderTab();
     });
   });
-  const flagList = body.querySelector<HTMLElement>('#flag-list');
-  const renderFlagList = (query: string): void => {
-    if (!flagList) return;
-    const q = query.trim().toLowerCase();
-    const all = pickerCountries(settings.lang);
-    const shown = (q
-      ? all.filter((c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase() === q)
-      : all.slice(0, 22)
-    ).slice(0, 40);
-    flagList.innerHTML =
-      `<button class="flag-option ${p.country === '' ? 'active' : ''}" data-country="">${esc(L('flagNone'))}</button>`
-      + shown.map((c) =>
-        `<button class="flag-option ${c.code === p.country ? 'active' : ''}" data-country="${c.code}">${flagHtml(c.code, settings.lang)}<span>${esc(c.name)}</span></button>`).join('');
-    hydrateFlags(flagList);
-    flagList.querySelectorAll<HTMLButtonElement>('[data-country]').forEach((b) => {
-      b.addEventListener('click', () => {
-        const code = b.dataset.country ?? '';
-        if (code !== '' && !isCountryCode(code)) return;
-        void store.updateCountry(code).then((updated) => {
-          profile = updated;
-          syncProfileIfGuest(updated.name, updated.country);
-          toast(L('saved'));
-          renderBars();
-          renderTab();
-        });
-      });
-    });
-  };
-  renderFlagList('');
-  body.querySelector<HTMLInputElement>('#flag-search')?.addEventListener('input', (e) => {
-    renderFlagList((e.target as HTMLInputElement).value);
-  });
-  body.querySelectorAll<HTMLButtonElement>('[data-avatar]').forEach((b) => {
-    b.addEventListener('click', () => {
-      void store.updateAvatar(b.dataset.avatar ?? '♞').then((updated) => {
-        profile = updated;
-        renderBars();
-        renderTab();
-      });
-    });
-  });
 }
-
 function renderTab(): void {
   const body = document.querySelector<HTMLElement>('#tab-body');
   if (!body) return;
   const sheetTitle = document.querySelector<HTMLElement>('#sheet-title');
-  if (sheetTitle) sheetTitle.textContent = activeTab === 'game' ? '' : L(activeTab as 'home' | 'play' | 'tables' | 'settings' | 'chat');
+  if (sheetTitle) sheetTitle.textContent = activeTab === 'game' ? '' : L(activeTab as 'home' | 'play' | 'learn' | 'tables' | 'settings' | 'chat');
   if (activeTab !== 'chat' && micStream) stopMic();
   if (activeTab === 'home') renderHomeTab(body);
   else if (activeTab === 'play') renderPlayTab(body);
+  else if (activeTab === 'learn') renderLearnTab(body);
   else if (activeTab === 'tables') renderTablesTab(body);
   else if (activeTab === 'chat') renderChatTab(body);
   else if (activeTab === 'settings') renderSettingsTab(body);
@@ -4033,7 +4749,7 @@ function renderTab(): void {
 function seedQaHome(): void {
   if (!profile) return;
   profile.name = 'عبدالرحمن';
-  profile.country = 'SA';
+  profile.overall = { rating: 1210, games: 42, wins: 24, losses: 15, draws: 3 };
   profile.ratings.blitz = { rating: 1210, games: 42, wins: 24, losses: 15, draws: 3 };
   profile.history = [
     { date: new Date().toISOString(), opponent: 'Garik77776', result: 'win', timeControl: '1+1', category: 'bullet', moves: 25, ratingBefore: 1196, ratingAfter: 1210 },
@@ -4077,6 +4793,8 @@ async function init(): Promise<void> {
   profile = await store.getProfile();
   buildApp();
   startGame();
+  initNavigation();
+  initInstall();
 
   const isReturning = hasCompletedOnboarding()
     || Boolean(storedToken())

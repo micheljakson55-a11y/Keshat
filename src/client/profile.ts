@@ -8,6 +8,12 @@
  * is the intended rating core there) without touching the UI.
  */
 
+import {
+  EXPERIENCE_INITIAL_RATING, isExperienceLevel, type ExperienceLevel,
+} from '../shared/rating';
+
+export type { ExperienceLevel };
+export { EXPERIENCE_INITIAL_RATING };
 export type TimeCategory = 'bullet' | 'blitz' | 'rapid' | 'classical';
 export type GameResult = 'win' | 'loss' | 'draw';
 
@@ -34,10 +40,18 @@ export interface HistoryEntry {
 
 export interface Profile {
   name: string;
-  /** ISO 3166-1 alpha-2 country code for the flag beside the name; '' = none chosen */
+  /**
+   * @deprecated Country is automatic now (server derives it from the
+   * connection); this legacy field is kept harmless and never sent.
+   */
   country: string;
-  /** emoji or short text chosen by the user as their avatar */
+  /** @deprecated Everyone uses the default Keshat avatar (or their Google photo). */
   avatar: string;
+  /** Self-declared experience chosen at onboarding; seeds the rating. */
+  experience: ExperienceLevel | null;
+  /** The one displayed rating — every local game updates it. */
+  overall: RatingRecord;
+  /** Per-category records, kept for history/compatibility, not displayed. */
   ratings: Record<TimeCategory, RatingRecord>;
   history: HistoryEntry[];
 }
@@ -54,7 +68,10 @@ export interface RecordGameInput {
 export interface ProfileStore {
   getProfile(): Promise<Profile>;
   updateName(name: string): Promise<Profile>;
+  updateExperience(experience: ExperienceLevel): Promise<Profile>;
+  /** @deprecated avatar picker removed; kept harmless. */
   updateAvatar(avatar: string): Promise<Profile>;
+  /** @deprecated country is automatic; kept harmless. */
   updateCountry(country: string): Promise<Profile>;
   recordGame(input: RecordGameInput): Promise<HistoryEntry>;
   getHistory(limit?: number): Promise<HistoryEntry[]>;
@@ -73,20 +90,58 @@ export function categoryFor(minutes: number | null): TimeCategory {
   return 'classical';
 }
 
-function freshRating(): RatingRecord {
-  return { rating: START_RATING, games: 0, wins: 0, losses: 0, draws: 0 };
+function freshRating(rating: number = START_RATING): RatingRecord {
+  return { rating, games: 0, wins: 0, losses: 0, draws: 0 };
 }
 
-export function freshProfile(): Profile {
+const CATEGORIES: TimeCategory[] = ['bullet', 'blitz', 'rapid', 'classical'];
+
+function isRatingRecord(v: unknown): v is RatingRecord {
+  if (!v || typeof v !== 'object') return false;
+  const r = v as Record<string, unknown>;
+  return ['rating', 'games', 'wins', 'losses', 'draws']
+    .every((k) => typeof r[k] === 'number' && Number.isFinite(r[k] as number));
+}
+
+/**
+ * Migrate a pre-unified profile: the overall rating comes from the
+ * most-played category (the best evidence of strength), while the
+ * game/W/D/L counts are the honest totals across categories. A profile
+ * with no games seeds from the chosen experience (else legacy 1500).
+ */
+export function migrateOverall(
+  ratings: Record<TimeCategory, RatingRecord>,
+  experience: ExperienceLevel | null,
+): RatingRecord {
+  const totals = CATEGORIES.reduce(
+    (acc, c) => ({
+      games: acc.games + ratings[c].games,
+      wins: acc.wins + ratings[c].wins,
+      losses: acc.losses + ratings[c].losses,
+      draws: acc.draws + ratings[c].draws,
+    }),
+    { games: 0, wins: 0, losses: 0, draws: 0 },
+  );
+  if (totals.games === 0) {
+    return freshRating(experience ? EXPERIENCE_INITIAL_RATING[experience] : START_RATING);
+  }
+  const best = CATEGORIES.reduce((a, c) => (ratings[c].games > ratings[a].games ? c : a), 'blitz' as TimeCategory);
+  return { rating: ratings[best].rating, ...totals };
+}
+
+export function freshProfile(experience: ExperienceLevel | null = null): Profile {
+  const seed = experience ? EXPERIENCE_INITIAL_RATING[experience] : START_RATING;
   return {
     name: '',
     country: '',
     avatar: '♞',
+    experience,
+    overall: freshRating(seed),
     ratings: {
-      bullet: freshRating(),
-      blitz: freshRating(),
-      rapid: freshRating(),
-      classical: freshRating(),
+      bullet: freshRating(seed),
+      blitz: freshRating(seed),
+      rapid: freshRating(seed),
+      classical: freshRating(seed),
     },
     history: [],
   };
@@ -105,12 +160,18 @@ export class LocalProfileStore implements ProfileStore {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return freshProfile();
       const parsed = JSON.parse(raw) as Partial<Profile>;
-      const base = freshProfile();
+      const experience = isExperienceLevel(parsed.experience) ? parsed.experience : null;
+      const base = freshProfile(experience);
+      const ratings = { ...base.ratings, ...(parsed.ratings ?? {}) };
       return {
         name: typeof parsed.name === 'string' ? parsed.name : base.name,
         country: typeof parsed.country === 'string' ? parsed.country : base.country,
         avatar: typeof parsed.avatar === 'string' && parsed.avatar ? parsed.avatar : base.avatar,
-        ratings: { ...base.ratings, ...(parsed.ratings ?? {}) },
+        experience,
+        overall: isRatingRecord(parsed.overall)
+          ? parsed.overall
+          : migrateOverall(ratings, experience),
+        ratings,
         history: Array.isArray(parsed.history) ? parsed.history : [],
       };
     } catch {
@@ -137,6 +198,21 @@ export class LocalProfileStore implements ProfileStore {
     return p;
   }
 
+  async updateExperience(experience: ExperienceLevel): Promise<Profile> {
+    const p = this.load();
+    p.experience = experience;
+    // Re-seed only before any game is played; never reset real progress.
+    if (p.overall.games === 0) {
+      const seed = EXPERIENCE_INITIAL_RATING[experience];
+      p.overall = freshRating(seed);
+      for (const c of CATEGORIES) {
+        if (p.ratings[c].games === 0) p.ratings[c] = freshRating(seed);
+      }
+    }
+    this.save(p);
+    return p;
+  }
+
   async updateAvatar(avatar: string): Promise<Profile> {
     const p = this.load();
     p.avatar = avatar.slice(0, 4) || '♞';
@@ -153,15 +229,19 @@ export class LocalProfileStore implements ProfileStore {
 
   async recordGame(input: RecordGameInput): Promise<HistoryEntry> {
     const p = this.load();
-    const rec = p.ratings[input.category];
     const score = input.result === 'win' ? 1 : input.result === 'draw' ? 0.5 : 0;
-    const before = rec.rating;
-    const after = eloUpdate(before, input.opponentRating, score, rec.games);
-    rec.rating = after;
-    rec.games += 1;
-    if (input.result === 'win') rec.wins += 1;
-    else if (input.result === 'loss') rec.losses += 1;
-    else rec.draws += 1;
+    const bump = (rec: RatingRecord): { before: number; after: number } => {
+      const before = rec.rating;
+      const after = eloUpdate(before, input.opponentRating, score, rec.games);
+      rec.rating = after;
+      rec.games += 1;
+      if (input.result === 'win') rec.wins += 1;
+      else if (input.result === 'loss') rec.losses += 1;
+      else rec.draws += 1;
+      return { before, after };
+    };
+    bump(p.ratings[input.category]); // kept for compatibility
+    const { before, after } = bump(p.overall); // the displayed rating
 
     const entry: HistoryEntry = {
       date: new Date().toISOString(),

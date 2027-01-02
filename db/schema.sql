@@ -24,7 +24,9 @@ CREATE TABLE IF NOT EXISTS users (
     guest_claimed_from  TEXT,                     -- original guest id, if upgraded
     avatar_url          TEXT,
     locale              TEXT NOT NULL DEFAULT 'ar',
-    country_code        TEXT,                     -- ISO 3166-1 alpha-2 flag beside the name; NULL = none chosen, changeable anytime (guests too)
+    country_code        TEXT,                     -- ISO 3166-1 alpha-2 flag; AUTOMATIC: derived server-side from Cloudflare request.cf.country only (client-sent values ignored; XX/T1/absent keep the stored value); NULL = not yet known
+    experience          TEXT CHECK (experience IN ('beginner', 'intermediate', 'advanced')),
+                                                  -- self-declared level at creation; seeds initial unified rating 100/600/1200 (RD 350). NULL = legacy account (1500 seed). Never changed/reset after creation; guest claim preserves it
     is_banned           INTEGER NOT NULL DEFAULT 0 CHECK (is_banned IN (0, 1)),
     created_at          INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000),
     last_seen_at        INTEGER
@@ -36,7 +38,11 @@ CREATE INDEX IF NOT EXISTS idx_users_google_sub ON users (google_sub);
 -- ---------------------------------------------------------------------------
 -- ratings: one Glicko-2 row per user per category.
 -- category: 'bullet' | 'blitz' | 'rapid' | 'classical' | 'overall'
--- ('overall' is the unified online rating across all rated time controls.)
+-- ('overall' is the PRIMARY unified rating: every rated game updates it,
+-- and seat/lobby/game-record ratings all reflect it. Category rows are
+-- detail/compatibility. All five rows seed at the same experience-based
+-- initial value — beginner 100 / intermediate 600 / advanced 1200, or
+-- 1500 for legacy accounts — with rd = 350 provisional.)
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS ratings (
     user_id     TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -110,7 +116,7 @@ CREATE TABLE IF NOT EXISTS games (
     pgn             TEXT NOT NULL DEFAULT '',
     final_fen       TEXT,
     ply_count       INTEGER NOT NULL DEFAULT 0,
-    white_rating_before REAL,
+    white_rating_before REAL,                     -- unified OVERALL rating before/after (primary)
     white_rating_after  REAL,
     black_rating_before REAL,
     black_rating_after  REAL,
@@ -223,3 +229,14 @@ CREATE INDEX IF NOT EXISTS idx_ws_tickets_expires ON ws_tickets (expires_at);
 --   INSERT OR IGNORE INTO ratings (user_id, category, rating, rd, volatility, games, wins, draws, losses, updated_at)
 --     SELECT id, 'overall', 1500, 350, 0.06, 0, 0, 0, 0, created_at FROM users;
 --   COMMIT;
+
+-- Migration: experience level (Stage 3) on an existing D1 database.
+-- Safe, additive, preserves every existing user/rating/game row; run it
+-- before or with the deploy that writes the column (the Worker also
+-- falls back to a column-less insert if it has not run yet, so account
+-- creation cannot break on ordering — but run it, or level labels are
+-- not persisted). Existing rows get NULL = legacy, ratings untouched.
+--   ALTER TABLE users ADD COLUMN experience TEXT
+--     CHECK (experience IN ('beginner', 'intermediate', 'advanced'));
+-- Fresh installs get the column from the CREATE TABLE above; do not run
+-- the ALTER on a fresh install (duplicate-column error).

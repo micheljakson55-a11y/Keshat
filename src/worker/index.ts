@@ -3,13 +3,25 @@
  *
  * Routes (agreed contract with the client):
  *   POST  /api/guest                 -> 201 {token, user}
- *   GET   /api/me          (Bearer)  -> {user}
- *   PATCH /api/me          (Bearer)  -> {user}
+ *     body {name?, experience?} — experience: 'beginner'|'intermediate'|
+ *     'advanced' seeds the initial unified rating 100/600/1200 (RD 350);
+ *     omitted = legacy 1500 seed; invalid = 400 invalid_experience.
+ *     Any client-sent `country` is IGNORED: the flag is derived
+ *     server-side from request.cf.country on guest create, Google auth,
+ *     GET /api/me and PATCH /api/me (valid ISO, not XX/T1; otherwise the
+ *     stored value is kept).
+ *   GET   /api/me          (Bearer)  -> {user}   (refreshes cf country)
+ *   PATCH /api/me          (Bearer)  -> {user}   (name only; country and
+ *     experience in the body are ignored — country is automatic and the
+ *     experience seed never resets an existing account)
  *   POST  /api/tables      (Bearer)  -> 201 {code, table}
  *   GET   /api/tables                -> {tables:[...]}   (public lobby)
  *   GET   /api/tables/:code          -> {table} | 404
  *   POST  /api/quickmatch  (Bearer)  -> {code, matched, seat, table}
  *   POST  /api/auth/google           -> {token, user, claimed} | 501
+ *     body {credential, experience?} — experience seeds ONLY a brand-new
+ *     Google account; claiming a guest / returning user preserves rating,
+ *     experience and history exactly.
  *   GET   /api/tables/:code/ws?token=&seat=&v=1   (WebSocket upgrade -> DO)
  *   GET   /api/health
  *
@@ -22,17 +34,21 @@
  * production should also enable Cloudflare rate-limiting rules. The DO
  * enforces the per-table limits (chat/move/voice/frame) authoritatively.
  */
-import { classifyTimeControl } from '../shared/index';
+import {
+  classifyTimeControl,
+  isExperienceLevel,
+  type ExperienceLevel,
+} from '../shared/index';
 import {
   generateTableCode,
+  countryFromCf,
   generateToken,
   hashToken,
   randomSeat,
-  sanitizeCountry,
   sanitizeName,
   verifyGoogleIdToken,
 } from './auth';
-import type { WorkerEnv } from './cf-types';
+import type { CfRequest, WorkerEnv } from './cf-types';
 import {
   D1Store,
   MemoryStore,
@@ -216,6 +232,39 @@ export function createWorker(opts: WorkerOptions = {}) {
     }
   }
 
+  /** Automatic flag source: Cloudflare cf.country, never the client body. */
+  function cfCountry(request: Request): string | null {
+    return countryFromCf((request as CfRequest).cf);
+  }
+
+  /**
+   * Validate an optional experience field. Omitted/null -> null (legacy
+   * 1500 seed for a new account; no-op for an existing one). Anything
+   * else must be the exact enum.
+   */
+  function parseExperience(
+    body: Record<string, unknown>,
+  ): { ok: true; experience: ExperienceLevel | null } | { ok: false } {
+    const raw = body['experience'];
+    if (raw === undefined || raw === null) return { ok: true, experience: null };
+    if (!isExperienceLevel(raw)) return { ok: false };
+    return { ok: true, experience: raw };
+  }
+
+  /**
+   * Store/update the user's country from cf when Cloudflare reports a
+   * valid one that differs. Invalid/absent cf keeps the stored value.
+   */
+  async function refreshCountry(
+    store: Store,
+    user: UserRecord,
+    request: Request,
+  ): Promise<UserRecord> {
+    const country = cfCountry(request);
+    if (!country || country === user.country) return user;
+    return (await store.updateUserProfile(user.id, { country })) ?? { ...user, country };
+  }
+
   async function publicUser(store: Store, user: UserRecord): Promise<Record<string, unknown>> {
     const [ratings, overall] = await Promise.all([
       store.getRatings(user.id),
@@ -225,8 +274,11 @@ export function createWorker(opts: WorkerOptions = {}) {
       id: user.id,
       name: user.name,
       country: user.country,
+      experience: user.experience ?? null,
       isGuest: user.isGuest,
       avatarUrl: user.avatarUrl,
+      /** Primary unified rating (same value as ratings.overall). */
+      rating: Math.round(overall.rating),
       ratings: {
         bullet: Math.round(ratings.bullet.rating),
         blitz: Math.round(ratings.blitz.rating),
@@ -423,12 +475,14 @@ export function createWorker(opts: WorkerOptions = {}) {
           name = sanitizeName(parsed.body['name']);
           if (!name) return error(request, env, 400, 'invalid_name');
         }
-        const country = sanitizeCountry(parsed.body['country']);
-        if (!country.ok) return error(request, env, 400, 'invalid_country');
+        const experience = parseExperience(parsed.body);
+        if (!experience.ok) return error(request, env, 400, 'invalid_experience');
+        // body.country is deliberately ignored: cf is the only source.
         const user: UserRecord = {
           id: crypto.randomUUID(),
           name: name ?? `ضيف ${generateTableCode(4)}`,
-          country: country.country,
+          country: cfCountry(request),
+          experience: experience.experience,
           isGuest: true,
           email: null,
           googleSub: null,
@@ -453,6 +507,8 @@ export function createWorker(opts: WorkerOptions = {}) {
         if (typeof credential !== 'string' || !credential) {
           return error(request, env, 400, 'missing_credential');
         }
+        const experience = parseExperience(parsed.body);
+        if (!experience.ok) return error(request, env, 400, 'invalid_experience');
         // Optional guest Bearer: claim that guest row in place (below).
         let guestUser: UserRecord | null = null;
         if (bearerToken(request)) {
@@ -492,10 +548,12 @@ export function createWorker(opts: WorkerOptions = {}) {
           claimed = user !== null;
         }
         if (!user) {
+          // Brand-new Google account: the only Google path that seeds.
           user = {
             id: crypto.randomUUID(),
             name: googleName,
-            country: null,
+            country: cfCountry(request),
+            experience: experience.experience,
             isGuest: false,
             email: profile.email,
             googleSub: profile.sub,
@@ -510,6 +568,9 @@ export function createWorker(opts: WorkerOptions = {}) {
           }
           throw caught;
         }
+        // Automatic flag follows cf on every sign-in; rating/experience/
+        // history of a claimed or returning account are never touched.
+        user = await refreshCountry(store, user, request);
         const token = await issueToken(store, user.id, 'refresh', now);
         return json(request, env, {
           token,
@@ -525,21 +586,22 @@ export function createWorker(opts: WorkerOptions = {}) {
         const user = await authUser(store, request, now);
         if (!user) return error(request, env, 401, 'unauthorized');
         if (method === 'GET') {
-          return json(request, env, { user: await publicUser(store, user) });
+          const refreshed = await refreshCountry(store, user, request);
+          return json(request, env, { user: await publicUser(store, refreshed) });
         }
         const parsed = await readBody(request);
         if (!parsed.ok) return error(request, env, parsed.status, parsed.code);
+        // Name is the only client-editable profile field. body.country
+        // and body.experience are ignored (automatic flag; seed is
+        // creation-only and never resets an existing account).
         const patch: { name?: string; country?: string | null } = {};
         if (parsed.body['name'] !== undefined) {
           const name = sanitizeName(parsed.body['name']);
           if (!name) return error(request, env, 400, 'invalid_name');
           patch.name = name;
         }
-        if (parsed.body['country'] !== undefined) {
-          const country = sanitizeCountry(parsed.body['country']);
-          if (!country.ok) return error(request, env, 400, 'invalid_country');
-          patch.country = country.country;
-        }
+        const country = cfCountry(request);
+        if (country && country !== user.country) patch.country = country;
         const updated = (await store.updateUserProfile(user.id, patch)) ?? user;
         return json(request, env, { user: await publicUser(store, updated) });
       }
@@ -831,11 +893,11 @@ export function createWorker(opts: WorkerOptions = {}) {
             return error(request, env, 501, 'table_do_not_configured');
           }
 
+          // Seat identity rating is the unified overall rating,
+          // server-authoritative, whatever the table's time control.
           let rating = 1500;
           if (user) {
-            const ratings = await store.getRatings(user.id);
-            const category = roomMeta.category === 'casual' ? 'blitz' : roomMeta.category;
-            rating = Math.round(ratings[category].rating);
+            rating = Math.round((await store.getOverallRating(user.id)).rating);
           }
 
           const headers = new Headers(request.headers);
@@ -849,6 +911,7 @@ export function createWorker(opts: WorkerOptions = {}) {
           headers.set('X-Keshat-User-Id', user?.id ?? `anon:${crypto.randomUUID()}`);
           headers.set('X-Keshat-User-Name', encodeURIComponent(user?.name ?? 'مشاهد'));
           headers.set('X-Keshat-User-Country', user?.country ?? '');
+          headers.set('X-Keshat-User-Avatar', encodeURIComponent(user?.avatarUrl ?? ''));
           headers.set('X-Keshat-User-Rating', String(rating));
           headers.set('X-Keshat-Is-Guest', user ? (user.isGuest ? '1' : '0') : '1');
           headers.set('X-Keshat-Authenticated', user ? '1' : '0');

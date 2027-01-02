@@ -50,14 +50,64 @@ Rules:
 
 - The Worker verifies the token, then forwards the upgrade to the table's DO
   with the resolved identity in internal headers (`X-Keshat-User-Id`,
-  `X-Keshat-Role-Hint`). The DO trusts only those headers, never anything in
-  client messages, for identity.
+  `X-Keshat-Role-Hint`, plus name/country/rating/`avatarUrl` — see §1.1).
+  The DO trusts only those headers, never anything in client messages, for
+  identity.
 - One identity may hold **one seat** per table. A second connection with the
   same identity replaces the first (old socket closed with code `4000`,
   reason `replaced`) — this is what makes phone→laptop handoff and
   reconnects clean.
 - A seat (white/black) is bound to an identity for the whole game, including
   across disconnects. Disconnecting never forfeits instantly; see §7.
+
+### 1.1 Identity: guest experience, cf country, unified rating, avatarUrl
+
+> Evolution update (2027-01-02): implemented locally, **not yet published**
+> to the live site. Service worker `keshat-v16`. Additive within protocol
+> v1 (new optional fields; no version bump).
+
+- **Guest creation / experience seed.** `POST /api/guest` body
+  `{name?, experience?}` where `experience` is
+  `'beginner' | 'intermediate' | 'advanced'`. For a brand-new guest it
+  seeds the initial unified rating **100 / 600 / 1200** (Glicko-2 RD 350;
+  all category rows seed at the same value). Omitted/`null` = legacy
+  **1500** seed (old clients keep working); any other value ->
+  `400 invalid_experience`. `POST /api/auth/google` accepts the same
+  optional `experience`, but it seeds **only a brand-new Google account**:
+  claiming a guest in place, or a returning user, preserves rating,
+  experience and history exactly — the seed never resets an existing
+  account. `PATCH /api/me` is name-only; `experience` (and `country`) in
+  its body are ignored.
+- **Country is automatic (cf only).** The flag country is derived
+  server-side solely from Cloudflare `request.cf.country`, refreshed on
+  guest create, Google auth, `GET /api/me` and `PATCH /api/me`. Any
+  client-sent `country` is ignored. Only a valid ISO country code is
+  stored; absent/invalid/non-country values (`XX`, `T1`) keep the
+  previously stored value (never blank a known flag). There is no manual
+  flag picker.
+- **Unified rating payload.** The primary rating everywhere is the
+  **unified overall** Glicko-2 rating, moved by every rated game at any
+  time control. `GET /api/me` returns `user.rating` (rounded overall)
+  plus `user.ratings = {bullet, blitz, rapid, classical, overall}`
+  (categories are detail/compatibility only), `user.experience`, and
+  `user.avatarUrl`. Lobby/table host and seat identities carry the
+  unified rating, not the table-category rating.
+- **Seat identity / `avatarUrl`.** Snapshot seats and `presence` carry
+  `{id, name, country, rating, isGuest, avatarUrl}` where `rating` is the
+  rounded unified overall rating and `avatarUrl` is the Google profile
+  picture URL for signed-in players, `null` for guests. The Worker passes
+  it to the DO via the internal `X-Keshat-User-Avatar` header (with
+  `X-Keshat-User-Rating` carrying the unified rating); clients never set
+  either.
+- **Deploy prerequisite.** Before or with deploying this update, run the
+  additive D1 migration from `db/schema.sql`:
+  `ALTER TABLE users ADD COLUMN experience TEXT CHECK (experience IN
+  ('beginner','intermediate','advanced'));`
+  Existing rows get `NULL` (legacy), ratings untouched. If it has not run
+  yet the Worker falls back to a column-less insert so account creation
+  cannot break on ordering — but experience labels are then not persisted,
+  so run it. (PNG icons are binary assets; a text-only publish cannot
+  carry `public/icons/*.png` — publish them as files.)
 
 ## 2. Message envelope
 
@@ -115,7 +165,7 @@ Broadcast events carry `seq`; direct replies don't.
 | `takeback_accepted` | `{ by, byId, acceptedBy, rewoundPlies, fen, turn, moveCount, table, game, clocks, serverTime }` | Request granted; the game rewound to before the requester's last move. `game`/`clocks` are the full authoritative snapshot — clients discard local state and render it, exactly like `snapshot`. |
 | `takeback_declined` | `{ by, offeredBy, offeredById, reason: "declined"\|"withdrawn", table, game, clocks, serverTime }` | Request refused (`by` = decliner) or withdrawn by the requester. A decline starts the requester's 30 s re-request cooldown. |
 | `takeback_expired` | `{ by, offeredBy, table, game, clocks, serverTime }` | Request lapsed unanswered after 30 s (DO alarm, or lazily on the next message/connect). No cooldown. A move cancelling a request instead flags `takebackCancelled: true, takebackOfferBy` on that `move_applied`. |
-| `game_over` | `{ gameId, result: "1-0"\|"0-1"\|"1/2-1/2", reason, pgn, ratings? }` | `reason`: `checkmate`, `resignation`, `timeout`, `stalemate`, `insufficient_material`, `fifty_move`, `threefold_repetition`, `draw_agreed`, `abandoned`, `abort`. `ratings` (rated games, account players): `{ white: { before, after }, black: { before, after } }` once D1 update completes; may arrive in a follow-up `ratings_updated` if D1 is slow — clients must handle either. |
+| `game_over` | `{ gameId, result: "1-0"\|"0-1"\|"1/2-1/2", reason, pgn, ratings? }` | `reason`: `checkmate`, `resignation`, `timeout`, `stalemate`, `insufficient_material`, `fifty_move`, `threefold_repetition`, `draw_agreed`, `abandoned`, `abort`. `ratings` (rated games): primary `{ white: { before, after }, black: { before, after } }` is the **unified overall** rating (§1.1), repeated under `ratings.overall`, with per-category detail under `ratings.category` (compatibility/detail only — display the primary). Sent once the D1 update completes; may arrive in a follow-up `ratings_updated` if D1 is slow — clients must handle either. Seat ratings update to the new unified values immediately, so a rematch shows fresh numbers. |
 | `chat` | `{ from, seat, text, serverTime }` | A chat message. Server stamps identity; client-supplied names are ignored. |
 | `voice_signal` | `{ from, kind, payload }` | Relayed WebRTC signaling from the other seated player. |
 | `pong` | `{ t, serverTime }` | Direct reply to `ping`. |

@@ -41,6 +41,13 @@ node -e '
 echo "Applying schema (idempotent)…"
 $WRANGLER d1 execute "$DB_NAME" --remote --file=db/schema.sql --yes
 
+# Migration: users.experience on databases created before Stage 3.
+HAS_EXP="$($WRANGLER d1 execute "$DB_NAME" --remote --json --command="SELECT COUNT(*) AS n FROM pragma_table_info('users') WHERE name='experience';" 2>/dev/null | grep -oE '"n": ?[0-9]+' | grep -oE '[0-9]+' | head -1 || true)"
+if [ "$HAS_EXP" != "1" ]; then
+  echo "Migrating: adding users.experience column…"
+  $WRANGLER d1 execute "$DB_NAME" --remote --yes --command="ALTER TABLE users ADD COLUMN experience TEXT CHECK (experience IN ('beginner', 'intermediate', 'advanced'));"
+fi
+
 echo "Deploying Worker (API + Durable Objects + static PWA, one origin)…"
 OUT="$($WRANGLER deploy 2>&1 | tee /dev/stderr)"
 URL="$(printf '%s\n' "$OUT" | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | head -1 || true)"

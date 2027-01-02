@@ -3,14 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#161512" />
+    <meta name="theme-color" content="#100D08" />
     <meta name="description" content="كشات — شطرنج اجتماعي بالعربية: طاولات مجلس، دردشة، ولعب ضد الحاسوب. Keshat — Arabic-first social chess." />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="كشات" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/icons/icon-192.png" type="image/png" sizes="192x192" />
     <link rel="apple-touch-icon" href="/icons/icon-192.png" />
     <title>كشات | Keshat</title>
     <script>
@@ -38,17 +38,16 @@
       })();
     </script>
     <style>
-      html,body{margin:0;padding:0;background:#12110f;color:#f2ece1;font-family:"Noto Sans Arabic","IBM Plex Sans Arabic","Geeza Pro","Segoe UI",system-ui,-apple-system,Roboto,Tahoma,Arial,sans-serif}
+      html,body{margin:0;padding:0;background:#100D08;color:#F1E7D0;font-family:"Noto Sans Arabic","IBM Plex Sans Arabic","Geeza Pro","Segoe UI",system-ui,-apple-system,Roboto,Tahoma,Arial,sans-serif}
       html[data-theme="light"],html[data-theme="light"] body{background:#f6f3ed;color:#1f1c18}
       .boot{min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px;box-sizing:border-box}
-      .boot .knight{font-size:78px;line-height:1;color:#85c99f;opacity:.92}
-      html[data-theme="light"] .boot .knight{color:#2d6a4f}
+      .boot .logo{height:112px;width:auto;border-radius:18px;background:#F1E7D0;border:1.5px solid #C7A77C;padding:6px 12px;box-sizing:border-box}
       .boot h1{font-size:40px;margin:0;font-weight:800;letter-spacing:.2px}
-      .boot p{font-size:18px;margin:0;color:#b9b1a1}
+      .boot p{font-size:18px;margin:0;color:#CBBFA6}
       html[data-theme="light"] .boot p{color:#595146}
-      .boot .bar{width:min(260px,68vw);height:6px;border-radius:99px;background:rgba(242,236,225,.12);overflow:hidden}
+      .boot .bar{width:min(260px,68vw);height:6px;border-radius:99px;background:rgba(241,231,208,.14);overflow:hidden}
       html[data-theme="light"] .boot .bar{background:rgba(31,28,24,.10)}
-      .boot .bar i{display:block;height:100%;width:40%;border-radius:99px;background:#4f9a6c;animation:boot-slide 1.1s ease-in-out infinite alternate}
+      .boot .bar i{display:block;height:100%;width:40%;border-radius:99px;background:#509B70;animation:boot-slide 1.1s ease-in-out infinite alternate}
       html[data-theme="light"] .boot .bar i{background:#2d6a4f}
       @keyframes boot-slide{from{transform:translateX(160%)}to{transform:translateX(-160%)}}
       @media(prefers-reduced-motion:reduce){.boot .bar i{animation:none;width:60%;margin:0 auto}}
@@ -57,7 +56,7 @@
   <body>
     <div id="app">
       <div class="boot" role="status" aria-label="جارٍ التحميل">
-        <div class="knight" aria-hidden="true">&#9822;</div>
+        <img class="logo" src="/icons/logo-identity.png" alt="" aria-hidden="true" width="65" height="104" />
         <h1>كشات</h1>
         <p>جارٍ تجهيز الطاولة…</p>
         <div class="bar" aria-hidden="true"><i></i></div>

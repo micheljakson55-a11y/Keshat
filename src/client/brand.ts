@@ -18,6 +18,18 @@ export const BRAND = {
   nameEn: 'Keshat',
   taglineAr: 'شطرنج العرب — العب، دردش، وتحدَّ أصحابك',
   taglineEn: 'Arabic social chess — play, chat, challenge your friends',
-  themeColor: '#161512',
-  backgroundColor: '#161512',
+  // Stage 2 palette (2027-01-02) — keep in sync with the dark tokens
+  // in styles.css, index.html boot/meta, and manifest.webmanifest.
+  themeColor: '#100D08',
+  backgroundColor: '#100D08',
+  palette: {
+    bg: '#100D08',
+    surface: '#24201A',
+    surface2: '#302A23',
+    green: '#438A61',
+    greenBright: '#509B70',
+    ivory: '#F1E7D0',
+    gold: '#C7A77C',
+    copper: '#A36C4C',
+  },
 } as const;

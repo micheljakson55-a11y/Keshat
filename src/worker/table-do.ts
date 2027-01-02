@@ -177,7 +177,14 @@ export class TableDO {
       id: request.headers.get('X-Keshat-User-Id') ?? `anon:${crypto.randomUUID()}`,
       name: decodeHeader(request.headers.get('X-Keshat-User-Name')) ?? 'مشاهد',
       country: request.headers.get('X-Keshat-User-Country') || null,
-      rating: Number(request.headers.get('X-Keshat-User-Rating') ?? 1500) || 1500,
+      avatarUrl: decodeHeader(request.headers.get('X-Keshat-User-Avatar')) || null,
+      // Unified overall rating from the Worker; allow 0/negative values
+      // a provisional beginner can legitimately reach (no `|| 1500`).
+      rating: (() => {
+        const raw = request.headers.get('X-Keshat-User-Rating');
+        const parsed = raw === null || raw.trim() === '' ? NaN : Number(raw);
+        return Number.isFinite(parsed) ? parsed : 1500;
+      })(),
       isGuest: request.headers.get('X-Keshat-Is-Guest') !== '0',
       authenticated: request.headers.get('X-Keshat-Authenticated') === '1',
     };

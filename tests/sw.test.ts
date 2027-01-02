@@ -13,7 +13,7 @@ const ORIGIN = 'https://majlis.example';
 function indexHtml(jsHash: string, cssHash: string): string {
   return `<!doctype html><html lang="ar" dir="rtl"><head>
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/icons/icon-192.png" type="image/png" />
     <link rel="apple-touch-icon" href="/icons/icon-192.png" />
     <script src="https://cdn.example.com/foreign.js"></script>
     <script type="module" crossorigin src="/assets/index-${jsHash}.js"></script>
@@ -24,7 +24,6 @@ function indexHtml(jsHash: string, cssHash: string): string {
 const MANIFEST = JSON.stringify({
   name: 'كشات',
   icons: [
-    { src: '/icons/icon.svg', sizes: 'any' },
     { src: '/icons/icon-192.png', sizes: '192x192' },
     { src: '/icons/icon-512.png', sizes: '512x512' },
     { src: '/icons/icon-maskable-512.png', sizes: '512x512' },
@@ -177,7 +176,7 @@ function serveApp(harness: Harness, jsHash = 'AbC123', cssHash = 'XyZ789'): void
   harness.routes.set(`/assets/index-${jsHash}.js`, () => new Response(`JS:${jsHash}`, { status: 200 }));
   harness.routes.set(`/assets/index-${cssHash}.css`, () => new Response(`CSS:${cssHash}`, { status: 200 }));
   harness.routes.set('/manifest.webmanifest', () => new Response(MANIFEST, { status: 200 }));
-  for (const icon of ['icon.svg', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'icon-extra-96.png']) {
+  for (const icon of ['icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'icon-extra-96.png']) {
     harness.routes.set(`/icons/${icon}`, () => new Response(`ICON:${icon}`, { status: 200 }));
   }
 }
@@ -196,7 +195,7 @@ describe('service worker precache (one online visit → offline boot)', () => {
     await harness.dispatch('install', {});
 
     expect(harness.skipWaitingCalled()).toBe(true);
-    expect(await harness.storage.keys()).toEqual(['keshat-v14']);
+    expect(await harness.storage.keys()).toEqual(['keshat-v16']);
     const paths = await cachedPaths(harness);
     expect(paths).toEqual(
       expect.arrayContaining([
@@ -205,7 +204,6 @@ describe('service worker precache (one online visit → offline boot)', () => {
         '/assets/index-AbC123.js',
         '/assets/index-XyZ789.css',
         '/manifest.webmanifest',
-        '/icons/icon.svg',
         '/icons/icon-192.png',
         '/icons/icon-512.png',
         '/icons/icon-maskable-512.png',
@@ -286,7 +284,7 @@ describe('service worker updates and fetch strategy', () => {
     await harness.dispatch('install', {});
     await harness.dispatch('activate', {});
     expect((await harness.storage.keys()).sort()).toEqual([
-      'keshat-v14',
+      'keshat-v16',
       'someone-elses-cache',
     ]);
     expect(harness.claimCalled()).toBe(true);
@@ -349,7 +347,7 @@ describe('service worker updates and fetch strategy', () => {
       // Returning null means event.respondWith was NOT called — request goes straight to network.
       expect(await harness.fetchEvent({ url, method: 'GET' })).toBeNull();
     }
-    const cache = await harness.storage.open('keshat-v14');
+    const cache = await harness.storage.open('keshat-v16');
     const storedKeys = [...cache.store.keys()];
     expect(storedKeys.some((k) => k.startsWith('/api/'))).toBe(false);
   });
@@ -357,7 +355,7 @@ describe('service worker updates and fetch strategy', () => {
   it('activate purges legacy /api/* entries from the active cache', async () => {
     const harness = loadServiceWorker();
     serveApp(harness);
-    const cache = await harness.storage.open('keshat-v14');
+    const cache = await harness.storage.open('keshat-v16');
     await cache.put('/api/me', new Response('{"user":"alice"}', { status: 200 }));
     await cache.put('/api/tables', new Response('{"tables":[]}', { status: 200 }));
     await cache.put('/assets/keep.js', new Response('ok', { status: 200 }));

@@ -13,7 +13,10 @@
 import {
   createCategoryRatings,
   ensureCategoryRatings,
+  initialRatingForExperience,
+  isExperienceLevel,
   type CategoryRatings,
+  type ExperienceLevel,
   type Rating,
   type TimeControlCategory,
 } from '../shared/index';
@@ -30,7 +33,15 @@ export type RatingKey = TimeControlCategory | 'overall';
 export interface UserRecord {
   id: string;
   name: string;
+  /** Automatic flag: derived server-side from request.cf.country only. */
   country: string | null;
+  /**
+   * Self-declared level chosen at creation; seeds the initial rating.
+   * Null for legacy accounts created before levels existed. Optional in
+   * the type for older callers/fixtures; stores always normalize to null.
+   * Never changed after creation (claiming a guest preserves it).
+   */
+  experience?: ExperienceLevel | null;
   isGuest: boolean;
   email: string | null;
   googleSub: string | null;
@@ -70,7 +81,7 @@ export interface IdentityRecord {
   name: string;
   country: string | null;
   isGuest: boolean;
-  /** Rounded rating in the table's category (blitz for casual). */
+  /** Rounded UNIFIED overall rating (the primary displayed rating). */
   rating: number;
 }
 
@@ -145,7 +156,10 @@ export interface Store {
     id: string,
     patch: { name?: string; country?: string | null },
   ): Promise<UserRecord | null>;
-  /** Claim a guest row in place for a Google identity (keeps id/ratings). */
+  /**
+   * Claim a guest row in place for a Google identity. Same id; experience,
+   * ratings and game history are untouched (never re-seeded/reset).
+   */
   claimGuest(
     id: string,
     google: { googleSub: string; email: string | null; name: string; avatarUrl: string | null },
@@ -216,12 +230,13 @@ export interface Store {
 const CATEGORIES: TimeControlCategory[] = ['bullet', 'blitz', 'rapid', 'classical'];
 const ALL_RATING_KEYS: RatingKey[] = [...CATEGORIES, 'overall'];
 
-function defaultDetail(): RatingDetail {
-  return { rating: 1500, rd: 350, volatility: 0.06, games: 0, wins: 0, draws: 0, losses: 0 };
+function defaultDetail(seed = 1500): RatingDetail {
+  return { rating: seed, rd: 350, volatility: 0.06, games: 0, wins: 0, draws: 0, losses: 0 };
 }
 
-function ratingCategoryOf(category: TableCategory): TimeControlCategory {
-  return category === 'casual' ? 'blitz' : category;
+/** Normalize an untrusted/legacy experience value to a level or null. */
+function normalizeExperience(raw: unknown): ExperienceLevel | null {
+  return isExperienceLevel(raw) ? raw : null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -245,14 +260,19 @@ export class MemoryStore implements Store {
   readonly games = new Map<string, GameRecord>();
 
   async createUser(user: UserRecord): Promise<void> {
-    this.users.set(user.id, { ...user });
-    const fresh = createCategoryRatings();
+    // Existing users are NEVER reset: a duplicate create is a no-op here
+    // (D1 rejects it on the primary key), ratings/history survive.
+    if (this.users.has(user.id)) return;
+    const experience = normalizeExperience(user.experience);
+    this.users.set(user.id, { ...user, experience });
+    // Overall is primary; category rows seed at the SAME initial value.
+    const fresh = createCategoryRatings(experience);
     this.ratings.set(user.id, {
       bullet: { ...fresh.bullet, wins: 0, draws: 0, losses: 0 },
       blitz: { ...fresh.blitz, wins: 0, draws: 0, losses: 0 },
       rapid: { ...fresh.rapid, wins: 0, draws: 0, losses: 0 },
       classical: { ...fresh.classical, wins: 0, draws: 0, losses: 0 },
-      overall: defaultDetail(),
+      overall: defaultDetail(initialRatingForExperience(experience)),
     });
   }
 
@@ -380,11 +400,12 @@ export class MemoryStore implements Store {
     return table ? { ...table } : null;
   }
 
-  private identity(userId: string | null, category: TableCategory): IdentityRecord | null {
+  private identity(userId: string | null): IdentityRecord | null {
     if (!userId) return null;
     const user = this.users.get(userId);
     if (!user) return null;
-    const detail = this.ratings.get(userId)?.[ratingCategoryOf(category)];
+    // Seat/host identity always shows the unified overall rating.
+    const detail = this.ratings.get(userId)?.overall;
     return {
       id: user.id,
       name: user.name,
@@ -397,7 +418,7 @@ export class MemoryStore implements Store {
   async getTableDetail(code: string): Promise<TableDetailRecord | null> {
     const table = await this.getTable(code);
     if (!table) return null;
-    return { ...table, host: this.identity(table.creatorId, table.category) };
+    return { ...table, host: this.identity(table.creatorId) };
   }
 
   async getRoomMeta(code: string): Promise<RoomMetaRecord | null> {
@@ -405,8 +426,8 @@ export class MemoryStore implements Store {
     if (!table) return null;
     return {
       ...table,
-      white: this.identity(table.whiteId, table.category),
-      black: this.identity(table.blackId, table.category),
+      white: this.identity(table.whiteId),
+      black: this.identity(table.blackId),
     };
   }
 
@@ -415,7 +436,7 @@ export class MemoryStore implements Store {
       .filter((t) => t.visibility === 'public' && (t.state === 'waiting' || t.state === 'playing'))
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, limit)
-      .map((t) => ({ ...t, host: this.identity(t.creatorId, t.category) }));
+      .map((t) => ({ ...t, host: this.identity(t.creatorId) }));
   }
 
   async findQuickMatch(query: QuickMatchQuery): Promise<TableMetaRecord | null> {
@@ -518,6 +539,8 @@ function rowToUser(row: Row): UserRecord {
     id: str(row, 'id') ?? '',
     name: str(row, 'display_name') ?? '',
     country: str(row, 'country_code'),
+    // Column may be absent pre-migration; normalizeExperience -> null.
+    experience: normalizeExperience(str(row, 'experience')),
     isGuest: num(row, 'is_guest') === 1,
     email: str(row, 'email'),
     googleSub: str(row, 'google_sub'),
@@ -568,45 +591,75 @@ const TABLE_SELECT = `
     b.is_guest AS b_is_guest, br.rating AS b_rating
   FROM tables_meta t
   LEFT JOIN users h ON h.id = t.creator_id
-  LEFT JOIN ratings hr ON hr.user_id = t.creator_id
-    AND hr.category = CASE WHEN t.category = 'casual' THEN 'blitz' ELSE t.category END
+  LEFT JOIN ratings hr ON hr.user_id = t.creator_id AND hr.category = 'overall'
   LEFT JOIN users w ON w.id = t.white_id
-  LEFT JOIN ratings wr ON wr.user_id = t.white_id
-    AND wr.category = CASE WHEN t.category = 'casual' THEN 'blitz' ELSE t.category END
+  LEFT JOIN ratings wr ON wr.user_id = t.white_id AND wr.category = 'overall'
   LEFT JOIN users b ON b.id = t.black_id
-  LEFT JOIN ratings br ON br.user_id = t.black_id
-    AND br.category = CASE WHEN t.category = 'casual' THEN 'blitz' ELSE t.category END`;
+  LEFT JOIN ratings br ON br.user_id = t.black_id AND br.category = 'overall'`;
 
 export class D1Store implements Store {
   constructor(private readonly db: D1Database) {}
 
   async createUser(user: UserRecord): Promise<void> {
-    const statements = [
+    const experience = normalizeExperience(user.experience);
+    // Overall primary; every category row seeds at the same initial value.
+    const seed = initialRatingForExperience(experience);
+    const ratingStatements = ALL_RATING_KEYS.map((category) =>
       this.db
         .prepare(
-          `INSERT INTO users (id, display_name, email, google_sub, is_guest, avatar_url, country_code, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO ratings (user_id, category, rating, rd, volatility, games, wins, draws, losses, updated_at)
+           VALUES (?, ?, ?, 350, 0.06, 0, 0, 0, 0, ?)`,
         )
-        .bind(
-          user.id,
-          user.name,
-          user.email,
-          user.googleSub,
-          user.isGuest ? 1 : 0,
-          user.avatarUrl,
-          user.country,
-          user.createdAt,
-        ),
-      ...ALL_RATING_KEYS.map((category) =>
+        .bind(user.id, category, seed, user.createdAt),
+    );
+    try {
+      await this.db.batch([
         this.db
           .prepare(
-            `INSERT INTO ratings (user_id, category, rating, rd, volatility, games, wins, draws, losses, updated_at)
-             VALUES (?, ?, 1500, 350, 0.06, 0, 0, 0, 0, ?)`,
+            `INSERT INTO users (id, display_name, email, google_sub, is_guest, avatar_url, country_code, experience, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .bind(user.id, category, user.createdAt),
-      ),
-    ];
-    await this.db.batch(statements);
+          .bind(
+            user.id,
+            user.name,
+            user.email,
+            user.googleSub,
+            user.isGuest ? 1 : 0,
+            user.avatarUrl,
+            user.country,
+            experience,
+            user.createdAt,
+          ),
+        ...ratingStatements,
+      ]);
+    } catch (error) {
+      // Pre-migration database (experience column not added yet, see
+      // db/schema.sql): retry without the column so account creation
+      // never breaks on deploy ordering. Rating seeding still applies;
+      // only the level label waits for the ALTER. D1 batch is
+      // transactional, so the failed attempt wrote nothing.
+      if (!(error instanceof Error) || !/experience/i.test(error.message) || !/column/i.test(error.message)) {
+        throw error;
+      }
+      await this.db.batch([
+        this.db
+          .prepare(
+            `INSERT INTO users (id, display_name, email, google_sub, is_guest, avatar_url, country_code, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .bind(
+            user.id,
+            user.name,
+            user.email,
+            user.googleSub,
+            user.isGuest ? 1 : 0,
+            user.avatarUrl,
+            user.country,
+            user.createdAt,
+          ),
+        ...ratingStatements,
+      ]);
+    }
   }
 
   async getUserById(id: string): Promise<UserRecord | null> {

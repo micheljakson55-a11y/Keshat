@@ -1,10 +1,16 @@
 /**
  * Glicko-2 ratings (Mark Glickman's system, as used by lichess).
  *
- * Each time-control category (bullet / blitz / rapid / classical) has a
- * fully independent rating. New players start at 1500 with a high rating
- * deviation (RD 350), so early results move the rating quickly and it
- * settles as RD shrinks.
+ * The unified **overall** rating is the primary, displayed rating: every
+ * rated game updates it, whatever the time control. Per-category ratings
+ * (bullet / blitz / rapid / classical) are kept alongside for compatibility
+ * and detail views. New players pick an experience level that seeds their
+ * initial rating (beginner 100 / intermediate 600 / advanced 1200; legacy
+ * accounts created without a level started at 1500) with a high rating
+ * deviation (RD 350), so early results move the rating quickly — a
+ * mis-seeded player calibrates within a few games — and it settles as RD
+ * shrinks. Category rows are seeded at the same initial value as overall
+ * so no surface ever shows a different starting number.
  *
  * Provisional rule (documented choice): a rating is provisional while
  * `rd > 110` **or** fewer than 30 rated games have been played in the
@@ -55,18 +61,63 @@ export const PROVISIONAL_GAMES_THRESHOLD = 30;
 const SCALE = 173.7178; // converts between Glicko and Glicko-2 scales
 const EPSILON = 0.000001; // convergence tolerance for the volatility iteration
 
-/** A fresh rating for a new player / new category. */
-export function defaultRating(): Rating {
-  return { rating: DEFAULT_RATING, rd: DEFAULT_RD, volatility: DEFAULT_VOLATILITY, games: 0 };
+/** Self-declared experience level chosen at account/guest creation. */
+export type ExperienceLevel = 'beginner' | 'intermediate' | 'advanced';
+
+export const EXPERIENCE_LEVELS: readonly ExperienceLevel[] = [
+  'beginner',
+  'intermediate',
+  'advanced',
+];
+
+/** Initial unified (overall) rating seeded per experience level. */
+export const EXPERIENCE_INITIAL_RATING: Record<ExperienceLevel, number> = {
+  beginner: 100,
+  intermediate: 600,
+  advanced: 1200,
+};
+
+/** Server-side enum validation for untrusted client input. */
+export function isExperienceLevel(raw: unknown): raw is ExperienceLevel {
+  return raw === 'beginner' || raw === 'intermediate' || raw === 'advanced';
 }
 
-/** Fresh ratings for all four categories. */
-export function createCategoryRatings(): CategoryRatings {
+/**
+ * Initial rating for a new player. `null`/`undefined` (no level supplied,
+ * e.g. a legacy client) keeps the historical 1500 seed; existing accounts
+ * are never re-seeded.
+ */
+export function initialRatingForExperience(
+  experience: ExperienceLevel | null | undefined,
+): number {
+  return experience ? EXPERIENCE_INITIAL_RATING[experience] : DEFAULT_RATING;
+}
+
+/** A fresh provisional rating (RD 350) at the given seed value. */
+export function defaultRating(seed: number = DEFAULT_RATING): Rating {
+  return { rating: seed, rd: DEFAULT_RD, volatility: DEFAULT_VOLATILITY, games: 0 };
+}
+
+/** Fresh provisional rating seeded from an experience level. */
+export function ratingForExperience(
+  experience: ExperienceLevel | null | undefined,
+): Rating {
+  return defaultRating(initialRatingForExperience(experience));
+}
+
+/**
+ * Fresh ratings for all four categories, each seeded at the same initial
+ * value as the unified overall rating (see header).
+ */
+export function createCategoryRatings(
+  experience?: ExperienceLevel | null,
+): CategoryRatings {
+  const seed = initialRatingForExperience(experience);
   return {
-    bullet: defaultRating(),
-    blitz: defaultRating(),
-    rapid: defaultRating(),
-    classical: defaultRating(),
+    bullet: defaultRating(seed),
+    blitz: defaultRating(seed),
+    rapid: defaultRating(seed),
+    classical: defaultRating(seed),
   };
 }
 

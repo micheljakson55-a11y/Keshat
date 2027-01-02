@@ -25,8 +25,10 @@ export function sanitizeName(raw: unknown): string | null {
 }
 
 /**
- * Validate a country: ISO 3166-1 alpha-2 (case-insensitive, stored upper),
- * or ''/null/undefined meaning "no flag". Returns { ok, country }.
+ * Validate a country code's shape: ISO 3166-1 alpha-2 (case-insensitive,
+ * stored upper), or ''/null/undefined meaning "no flag".
+ * Returns { ok, country }. NOTE: shape validation only — client-supplied
+ * countries are never trusted for the stored flag (see countryFromCf).
  */
 export function sanitizeCountry(
   raw: unknown,
@@ -36,6 +38,23 @@ export function sanitizeCountry(
   const upper = raw.trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(upper)) return { ok: false };
   return { ok: true, country: upper };
+}
+
+/**
+ * Automatic country from Cloudflare's request.cf.country — the ONLY source
+ * trusted for a user's flag. Returns the upper-case ISO alpha-2 code, or
+ * null when cf is absent/invalid or reports a non-country value
+ * ('XX' = unknown, 'T1' = Tor exit node). A null result means "keep
+ * whatever is stored", never "clear the flag".
+ */
+export function countryFromCf(cf: unknown): string | null {
+  if (!cf || typeof cf !== 'object') return null;
+  const raw = (cf as { country?: unknown }).country;
+  if (typeof raw !== 'string') return null;
+  const upper = raw.trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(upper)) return null;
+  if (upper === 'XX' || upper === 'T1') return null;
+  return upper;
 }
 
 /* ------------------------------------------------------------------ */

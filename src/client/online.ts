@@ -10,10 +10,16 @@
  * explicit user action (tables tab, quick match, invite link).
  *
  * Identity: guests are full citizens. On first online use we POST
- * /api/guest with the profile name/country and keep the token in
- * localStorage, so the same guest (and seat, and rating) survives
- * refreshes and reconnects. Signing in later only saves progress.
+ * /api/guest with the profile name + chosen experience (which seeds the
+ * unified rating for a new guest) and keep the token in localStorage,
+ * so the same guest (and seat, and rating) survives refreshes and
+ * reconnects. Country is automatic — the server derives the flag from
+ * the connection and the client never sends one. Signing in later only
+ * saves progress.
  */
+import { isExperienceLevel, type ExperienceLevel } from '../shared/rating';
+
+export type { ExperienceLevel };
 
 /**
  * Public front door is keshat.pages.dev (clean link to share); the online
@@ -37,8 +43,14 @@ export type SeatColor = 'white' | 'black';
 export interface OnlineUser {
   id: string;
   name: string;
+  /** Automatic flag from the server (connection country); never client-sent. */
   country: string | null;
   isGuest: boolean;
+  /** Unified overall rating (same value as ratings.overall). */
+  rating?: number;
+  experience?: ExperienceLevel | null;
+  /** Google profile photo when signed in; null/absent = default avatar. */
+  avatarUrl?: string | null;
   ratings: { bullet: number; blitz: number; rapid: number; classical: number; overall?: number };
   overallGames?: number;
   overallWins?: number;
@@ -61,10 +73,12 @@ export interface GoogleAuthResult {
 export interface OnlinePlayer {
   id: string;
   name: string;
-  country: string;
+  country: string | null;
+  /** Unified overall rating. */
   rating: number;
   isGuest: boolean;
   connected: boolean;
+  avatarUrl?: string | null;
 }
 
 export interface OnlineTimeControl {
@@ -79,6 +93,8 @@ export interface TableSummary {
   code: string;
   state: string;
   rated: boolean;
+  visibility?: string;
+  createdAt?: number;
   timeControl: OnlineTimeControl;
   host: { name: string; country: string; rating: number } | null;
   seats: { white: unknown; black: unknown };
@@ -162,6 +178,17 @@ export class OnlineError extends Error {
 const TOKEN_KEY = 'keshat-online-token-v1';
 const USER_KEY = 'keshat-online-user-v1';
 const ONBOARDED_KEY = 'keshat-onboarded-v1';
+const EXPERIENCE_KEY = 'keshat-experience-v1';
+
+/** Experience chosen at onboarding, kept locally to seed new identities. */
+export function storedExperience(): ExperienceLevel | null {
+  const raw = storageGet(EXPERIENCE_KEY);
+  return isExperienceLevel(raw) ? raw : null;
+}
+
+export function saveExperience(experience: ExperienceLevel): void {
+  storageSet(EXPERIENCE_KEY, experience);
+}
 
 function storageGet(key: string): string | null {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -220,7 +247,11 @@ export async function fetchAuthConfig(): Promise<AuthConfig> {
   }
 }
 
-export async function signInWithGoogle(credential: string): Promise<GoogleAuthResult> {
+export async function signInWithGoogle(
+  credential: string,
+  experience?: ExperienceLevel | null,
+): Promise<GoogleAuthResult> {
+  const exp = experience ?? storedExperience();
   const data = await api<{
     token: string;
     user: OnlineUser;
@@ -229,7 +260,9 @@ export async function signInWithGoogle(credential: string): Promise<GoogleAuthRe
     previousGuestRating?: number | null;
   }>('/api/auth/google', {
     method: 'POST',
-    body: JSON.stringify({ credential }),
+    // Experience seeds ONLY a brand-new Google account; the server
+    // ignores it for existing accounts and guest claims.
+    body: JSON.stringify({ credential, ...(exp ? { experience: exp } : {}) }),
   }, true);
   saveIdentity(data.token, data.user);
   markOnboardingComplete();
@@ -280,20 +313,25 @@ async function api<T>(path: string, init: RequestInit = {}, auth = false): Promi
 
 /**
  * Make sure we have a guest identity, creating one from the profile
- * name/country on first online use. A stored token is validated with
- * GET /api/me; if the server no longer knows it (401), a fresh guest is
- * created. Offline errors propagate — the caller shows the honest
- * "online needs the server" note and bot play continues.
+ * name + experience on first online use. A stored token is validated
+ * with GET /api/me (which also refreshes the automatic flag); if the
+ * server no longer knows it (401), a fresh guest is created. Country
+ * is never sent — the server derives it from the connection. Offline
+ * errors propagate — the caller shows the honest "online needs the
+ * server" note and bot play continues.
  */
-export async function ensureGuest(name: string, country: string): Promise<OnlineUser> {
+export async function ensureGuest(
+  name: string,
+  experience?: ExperienceLevel | null,
+): Promise<OnlineUser> {
   const token = storedToken();
   if (token) {
     try {
       const { user } = await api<{ user: OnlineUser }>('/api/me', {}, true);
       storageSet(USER_KEY, JSON.stringify(user));
-      // Keep the server copy in step with the local profile.
-      if (user.name !== name || (user.country ?? '') !== country) {
-        return patchMe(name, country).catch(() => user);
+      // Keep the server name in step with the local profile.
+      if (name && user.name !== name) {
+        return patchMe(name).catch(() => user);
       }
       return user;
     } catch (err) {
@@ -304,33 +342,35 @@ export async function ensureGuest(name: string, country: string): Promise<Online
       }
     }
   }
+  const exp = experience ?? storedExperience();
   const created = await api<{ token: string; user: OnlineUser }>('/api/guest', {
     method: 'POST',
-    body: JSON.stringify({ name, country }),
+    body: JSON.stringify({ name, ...(exp ? { experience: exp } : {}) }),
   });
   saveIdentity(created.token, created.user);
   return created.user;
 }
 
-export async function patchMe(name: string, country: string): Promise<OnlineUser> {
+/** PATCH accepts {name} only — country/experience are server-owned. */
+export async function patchMe(name: string): Promise<OnlineUser> {
   const { user } = await api<{ user: OnlineUser }>('/api/me', {
     method: 'PATCH',
-    body: JSON.stringify({ name, country }),
+    body: JSON.stringify({ name }),
   }, true);
   storageSet(USER_KEY, JSON.stringify(user));
   return user;
 }
 
 /**
- * Profile name/country changed locally: mirror it to the server guest,
- * but only if a guest already exists — editing your profile must not by
+ * Profile name changed locally: mirror it to the server guest, but
+ * only if a guest already exists — editing your profile must not by
  * itself create an online identity or fail when offline.
  */
-export function syncProfileIfGuest(name: string, country: string): void {
+export function syncProfileIfGuest(name: string): void {
   if (!storedToken()) return;
   const known = storedUser();
-  if (known && known.name === name && (known.country ?? '') === country) return;
-  void patchMe(name, country).catch(() => { /* offline — next online use re-syncs */ });
+  if (known && known.name === name) return;
+  void patchMe(name).catch(() => { /* offline — next online use re-syncs */ });
 }
 
 export async function listTables(): Promise<TableSummary[]> {

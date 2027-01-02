@@ -66,6 +66,19 @@ export interface WorkerEnv {
   [key: string]: unknown;
 }
 
+/**
+ * Subset of Cloudflare's request.cf properties we read. `country` is the
+ * ISO 3166-1 alpha-2 code Cloudflare derived from the client IP ('XX' =
+ * unknown, 'T1' = Tor); it is the only trusted source for a user's flag.
+ */
+export interface CloudflareRequestCf {
+  country?: string;
+  [key: string]: unknown;
+}
+
+/** A fetch Request as seen inside a Worker (cf is absent in Node/tests). */
+export type CfRequest = Request & { cf?: CloudflareRequestCf };
+
 declare global {
   // Workers-only global; absent in Node (tests never construct a pair).
   const WebSocketPair: new () => { 0: ServerWebSocket; 1: ServerWebSocket };
