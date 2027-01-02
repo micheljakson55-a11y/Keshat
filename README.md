@@ -9,8 +9,9 @@ The goal: for Arabic-speaking players, feel **better than Chess.com/Lichess**
 — not by out-featuring them, but by being social-first, Arabic-first (RTL,
 Arabic UI copy, Arabic voice rooms), and light enough to run on free tiers.
 
-> **Status: static PWA live at https://keshat.pages.dev; online backend
-> built + tested locally, not yet deployed.** The live site opens on a
+> **Status: fully online at https://keshat.pages.dev** (clean public
+> link; the client calls the Cloudflare Worker API cross-origin, Worker +
+> D1 + Durable Objects behind it). The live site opens on a
 > home page (previous games, stats, bottom navigation), has one clear
 > play section, a consent-based takeback (تراجع) button, full-height
 > chat, a layered charcoal/copper/sage palette, and dark/light themes

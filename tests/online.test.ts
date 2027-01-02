@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 // @ts-ignore - node:module types unavailable (@types/node not a dependency)
 import { createRequire } from 'node:module';
 import { createWorker } from '../src/worker/index';
+import { apiBaseForHost } from '../src/client/online';
 import { MemoryStore } from '../src/worker/store';
 import { TableRoom, type RoomConnection, type RoomIdentity } from '../src/worker/table-core';
 import type { WorkerEnv } from '../src/worker/cf-types';
@@ -901,5 +902,14 @@ describe('D1Store SQL', () => {
     expect(claimed!.isGuest).toBe(false);
     expect((await store.getUserByGoogleSub('sub-1'))!.id).toBe('u1');
     expect((await store.getRatings('u1')).blitz.rating).toBe(1600);
+  });
+});
+
+
+describe('public front door API base', () => {
+  it('routes keshat.pages.dev to the Worker origin, same-origin elsewhere', () => {
+    expect(apiBaseForHost('keshat.pages.dev')).toBe('https://keshat.a4lynx.workers.dev');
+    expect(apiBaseForHost('keshat.a4lynx.workers.dev')).toBe('');
+    expect(apiBaseForHost('localhost')).toBe('');
   });
 });

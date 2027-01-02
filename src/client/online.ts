@@ -15,6 +15,22 @@
  * refreshes and reconnects. Signing in later only saves progress.
  */
 
+/**
+ * Public front door is keshat.pages.dev (clean link to share); the online
+ * API lives on the Worker origin. On the Pages host, call the Worker
+ * cross-origin (the Worker allows exactly this Origin via ALLOWED_ORIGIN).
+ * Everywhere else (Worker origin, localhost) the API is same-origin.
+ */
+export function apiBaseForHost(hostname: string): string {
+  return hostname === 'keshat.pages.dev'
+    ? 'https://keshat.a4lynx.workers.dev'
+    : '';
+}
+
+function apiBase(): string {
+  return typeof window === 'undefined' ? '' : apiBaseForHost(window.location.hostname);
+}
+
 export type Seat = 'white' | 'black' | 'spectator';
 export type SeatColor = 'white' | 'black';
 
@@ -233,7 +249,7 @@ async function api<T>(path: string, init: RequestInit = {}, auth = false): Promi
   }
   let res: Response;
   try {
-    res = await fetch(path, { ...init, headers: { ...headers, ...(init.headers as object) } });
+    res = await fetch(`${apiBase()}${path}`, { ...init, headers: { ...headers, ...(init.headers as object) } });
   } catch {
     // Network failure, DNS, or a static host with no /api at all.
     throw new OnlineError('offline', `Cannot reach ${path}`);
@@ -538,8 +554,10 @@ export class TableConnection {
       }
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/api/tables/${encodeURIComponent(this.code)}/ws`
+    const base = apiBase();
+    const wsHost = base ? new URL(base).host : window.location.host;
+    const proto = base || window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${wsHost}/api/tables/${encodeURIComponent(this.code)}/ws`
       + `?seat=${this.seat}&v=1${ticketQuery}`;
     let ws: WebSocket;
     try {

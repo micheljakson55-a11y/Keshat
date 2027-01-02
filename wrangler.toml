@@ -49,8 +49,8 @@ database_id = "REPLACE_WITH_ID_FROM_WRANGLER_D1_CREATE"
 # full play regardless. Abdulrahman creates the client and fills this in —
 # see docs/DEPLOY.md. ID-token verification needs no client secret.
 GOOGLE_CLIENT_ID = ""
-# Optional: extra allowed Origin for API CORS (leave empty for same-origin).
-ALLOWED_ORIGIN = ""
+# Public front door (keshat.pages.dev) calls this Worker cross-origin.
+ALLOWED_ORIGIN = "https://keshat.pages.dev"
 
 [observability]
 enabled = true

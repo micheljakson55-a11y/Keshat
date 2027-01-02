@@ -47,11 +47,22 @@ URL="$(printf '%s\n' "$OUT" | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | 
 if [ -n "$URL" ]; then
   echo "Deployed: $URL"
   echo "KESHAT_WORKER_URL=$URL" >> "${GITHUB_OUTPUT:-/dev/null}" || true
+  HEALTH_OK=""
   for i in 1 2 3 4 5; do
-    if curl -fsS "$URL/api/health"; then echo; echo "Health OK: $URL/api/health"; exit 0; fi
+    if curl -fsS "$URL/api/health"; then echo; echo "Health OK: $URL/api/health"; HEALTH_OK=1; break; fi
     echo "Health not ready yet (attempt $i), retrying…"; sleep 5
   done
-  echo "::warning::Deploy finished but /api/health did not answer yet — check $URL manually."
+  if [ -z "$HEALTH_OK" ]; then
+    echo "::warning::Deploy finished but /api/health did not answer yet — check $URL manually."
+  fi
 else
   echo "::warning::Deploy finished; workers.dev URL not found in output — check the log above."
 fi
+
+# Public front door: same build on Pages (clean keshat.pages.dev link).
+# The client calls the Worker API cross-origin from that host.
+echo "Deploying Pages front door (keshat.pages.dev)…"
+$WRANGLER pages deploy dist --project-name=keshat --branch=main
+curl -fsS -o /dev/null -w "Pages front door HTTP %{http_code}\n" https://keshat.pages.dev/ || \
+  echo "::warning::Pages deployed but https://keshat.pages.dev/ did not answer yet."
+echo "KESHAT_PUBLIC_URL=https://keshat.pages.dev" >> "${GITHUB_OUTPUT:-/dev/null}" || true

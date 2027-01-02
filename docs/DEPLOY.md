@@ -52,12 +52,16 @@ secrets exist the workflow skips cleanly (green, with a notice).
 
 ### Final URL decision
 
-- **Online (real tables/invites/voice): `https://keshat.<account-subdomain>.workers.dev`**
-  — one Worker serves site + `/api` same-origin, so invite links
-  `/?table=CODE` just work. This becomes the link to share.
-- `https://keshat.pages.dev` stays as the **static mirror** (bot/local
-  play) until/unless a custom domain is bought and routed to the Worker;
-  its online buttons honestly report the server is unreachable there.
+- **Public link to share: `https://keshat.pages.dev`** — clean front
+  door, full online. The client there calls the Worker API cross-origin
+  (`apiBaseForHost` in `src/client/online.ts`); the Worker allows exactly
+  that Origin (`ALLOWED_ORIGIN` in `wrangler.toml`). Invite links
+  `https://keshat.pages.dev/?table=CODE` just work.
+- The Worker origin `https://keshat.<account-subdomain>.workers.dev`
+  serves the same app + `/api` same-origin and keeps working, but it is
+  not the link to share (account name in the URL).
+- CI deploys both on every push to `main` (`scripts/ci-deploy.sh`:
+  Worker, then `wrangler pages deploy dist --project-name=keshat`).
 - Later option (needs a domain, his approval): route `keshat.<domain>`
   to the Worker and retire the Pages mirror.
 

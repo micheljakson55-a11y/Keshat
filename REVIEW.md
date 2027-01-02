@@ -1,7 +1,7 @@
 # Review guide — كشات Keshat
 
 You are reviewing **Keshat**, an Arabic-first social chess PWA.
-Live (static build): https://keshat.pages.dev
+Live (full online): https://keshat.pages.dev
 
 كشات = كش (check) + كشتة (a gathering with friends). The idea: chess for
 Arabic speakers that feels like sitting at a majlis table with friends —
@@ -43,8 +43,11 @@ Arabic RTL is the primary interface; English is the second language.
 
 ## Honest status
 
-- The **static PWA is live** at keshat.pages.dev (play vs bot / local).
-- The **online backend is built and tested locally but NOT deployed**:
+- The **full app is live** at keshat.pages.dev: play vs bot / local,
+  plus real online tables/invites/voice. The Pages host is the clean
+  public front door; the client calls the Worker API cross-origin
+  (Worker allows exactly that Origin).
+- The **online backend is deployed** (GitHub Actions on push to main):
   one Cloudflare Worker serving the PWA + `/api/*` + one Durable Object
   per table + D1 (SQLite). Server-authoritative moves/clocks, invite
   codes, quickmatch, chat, reconnect/resync, takeback protocol, ratings
@@ -116,7 +119,7 @@ main.ts verbatim — colours, navigation, transitions, spacing and their
 smaller base type included. Our merged features (WS tickets, moderation,
 takeback, voice toggle, chat keyboard-drop, hint/focus, flags) were
 verified present in that base; no breakage fixes were needed (no
-horizontal overflow 320–1280, 230/230 tests). SW keshat-v13.
+horizontal overflow 320–1280, 231/231 tests). SW keshat-v14.
 
 ## Known limitations (please verify / challenge these)
 
