@@ -7,7 +7,7 @@ import { pieceSvg, PIECE_SETS, isPieceSetId, type PieceSetId } from './pieces';
 import { openingFor } from './openings';
 import {
   LocalProfileStore, categoryFor,
-  type Profile, type ProfileStore, type GameResult,
+  type Profile, type ProfileStore, type GameResult, type ExperienceLevel,
 } from './profile';
 import { playSound, setSoundEnabled, setSoundVolume, unlockAudio } from './sound';
 import { qrCodeSvg } from './qr';
@@ -16,7 +16,7 @@ import {
   TableConnection, ensureGuest, listTables, createTable, getTable, quickMatch,
   inviteUrl, inviteShareText, whatsappShareUrl, syncProfileIfGuest, storedUser,
   storedToken, logout, submitReport, listServerGames,
-  hasCompletedOnboarding, markOnboardingComplete, fetchAuthConfig, signInWithGoogle,
+  hasCompletedOnboarding, markOnboardingComplete, fetchAuthConfig, signInWithGoogle, saveExperience,
   saveStoredUser,
   OnlineError,
   type Seat, type SeatColor, type TableSummary, type TableInfo, type OnlineGame,
@@ -27,6 +27,7 @@ import { VoiceCall, type VoiceSignal, type VoiceState, type VoiceFailure } from 
 import {
   renderTimeControlPicker, bindTimeControlPicker, isUntimedPresetIndex,
 } from './time-control';
+import { createInstallManager } from './install';
 
 /* NOTE: uses chess.js directly for rendering/move generation. Online,
    the server (src/shared core in the table Durable Object) is the only
@@ -448,8 +449,11 @@ function buildApp(): void {
   $('#app').innerHTML = `
   <div class="wrap">
     <header class="top">
+      <div class="top-slot">
+        <button class="install-btn" id="btn-install" hidden>${esc(L('installApp'))}</button>
+      </div>
       <div class="brand">
-        <div class="mark" aria-hidden="true">${svgPiece('w', 'n')}</div>
+        <div class="mark" aria-hidden="true"><img src="/icons/logo-identity.png" alt="" /></div>
         <h1>${esc(L('appName'))}</h1>
       </div>
       <div class="top-actions">
@@ -547,6 +551,17 @@ function buildApp(): void {
     setZen(false);
   });
   $('#btn-invite-top').addEventListener('click', () => void invite());
+  const installBtn = document.querySelector<HTMLButtonElement>('#btn-install');
+  if (installBtn) {
+    const manager = createInstallManager(window, {
+      onChange: (d) => { installBtn.hidden = !d.show; },
+    });
+    installBtn.hidden = !manager.decision().show;
+    installBtn.addEventListener('click', () => {
+      if (manager.decision().kind === 'ios-guide') toast(L('installIosGuide'));
+      else void manager.promptInstall();
+    });
+  }
   $('#btn-voice').addEventListener('click', () => onVoiceButton());
   $('#btn-chat').addEventListener('click', () => goTab('chat'));
   $('#btn-resign').addEventListener('click', () => void requestResign());
@@ -2003,6 +2018,11 @@ function showOnboardingModal(): void {
         <label for="ob-guest-name">${esc(L('playAsGuest'))}</label>
         <input id="ob-guest-name" type="text" maxlength="40" dir="auto" autocomplete="nickname"
                placeholder="${esc(L('guestNamePlaceholder'))}" value="${esc(profile?.name ?? '')}">
+        <div class="exp-title">${esc(L('expTitle'))}</div>
+        <div class="exp-options" role="radiogroup" aria-label="${esc(L('expTitle'))}">
+          ${(['beginner', 'intermediate', 'advanced'] as ExperienceLevel[]).map((lvl) =>
+            `<button type="button" class="exp-option${lvl === (profile?.experience ?? 'intermediate') ? ' active' : ''}" data-exp="${lvl}" role="radio" aria-checked="${lvl === (profile?.experience ?? 'intermediate')}">${esc(L(lvl === 'beginner' ? 'expBeginner' : lvl === 'intermediate' ? 'expIntermediate' : 'expAdvanced'))}</button>`).join('')}
+        </div>
         <button type="submit" class="btn primary play-now">${esc(L('enterMajlis'))}</button>
       </form>
       <p class="onboard-note">${esc(L('guestInstantNote'))}</p>
@@ -2015,10 +2035,22 @@ function showOnboardingModal(): void {
 
   const form = back.querySelector<HTMLFormElement>('#ob-guest-form');
   const input = back.querySelector<HTMLInputElement>('#ob-guest-name');
+  let chosenExp: ExperienceLevel = profile?.experience ?? 'intermediate';
+  back.querySelectorAll<HTMLButtonElement>('.exp-option').forEach((b) => {
+    b.addEventListener('click', () => {
+      chosenExp = b.dataset.exp as ExperienceLevel;
+      back.querySelectorAll('.exp-option').forEach((x) => {
+        x.classList.toggle('active', x === b);
+        x.setAttribute('aria-checked', String(x === b));
+      });
+    });
+  });
   form?.addEventListener('submit', (e) => {
     e.preventDefault();
     const raw = (input?.value ?? '').trim();
     markOnboardingComplete();
+    saveExperience(chosenExp);
+    void store.updateExperience(chosenExp).then((updated) => { profile = updated; });
     if (raw) {
       void store.updateName(raw).then((updated) => {
         profile = updated;
@@ -2759,7 +2791,7 @@ function setTableUrlParam(code: string | null): void {
 }
 
 async function ensureOnlineGuest() {
-  return ensureGuest(displayName(), profile?.country ?? '');
+  return ensureGuest(displayName(), profile?.experience ?? undefined);
 }
 
 /**
@@ -4174,7 +4206,7 @@ function renderProfileTab(body: HTMLElement): void {
     const input = body.querySelector<HTMLInputElement>('#name-input');
     void store.updateName(input?.value ?? '').then((updated) => {
       profile = updated;
-      syncProfileIfGuest(updated.name, updated.country);
+      syncProfileIfGuest(updated.name);
       toast(L('saved'));
       renderBars();
       renderTab();
@@ -4200,7 +4232,7 @@ function renderProfileTab(body: HTMLElement): void {
         if (code !== '' && !isCountryCode(code)) return;
         void store.updateCountry(code).then((updated) => {
           profile = updated;
-          syncProfileIfGuest(updated.name, updated.country);
+          syncProfileIfGuest(updated.name);
           toast(L('saved'));
           renderBars();
           renderTab();

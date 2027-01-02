@@ -4053,3 +4053,18 @@ body.zen {
   }
 }
 
+
+/* Restored approved features (brand centre, install, experience) */
+:root { --ivory: #f7f6f2; --gold: #c9985a; }
+header.top { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; }
+header.top .brand { grid-column: 2; justify-self: center; }
+header.top .top-slot { grid-column: 1; justify-self: start; min-width: 0; }
+header.top .top-actions { grid-column: 3; justify-self: end; }
+.brand .mark { background: var(--ivory); border: 1.5px solid var(--gold); overflow: hidden; }
+.brand .mark img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.install-btn { min-height: 40px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--accent-border); background: var(--accent-soft); color: var(--accent-text); font: inherit; font-weight: 700; cursor: pointer; white-space: nowrap; }
+.install-btn[hidden] { display: none; }
+.exp-title { font-weight: 700; margin-top: 4px; }
+.exp-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.exp-option { min-height: 48px; border-radius: 12px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text); font: inherit; font-weight: 700; cursor: pointer; }
+.exp-option.active { background: var(--accent-btn); color: var(--accent-on); border-color: var(--accent-btn); }

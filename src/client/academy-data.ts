@@ -283,7 +283,7 @@ export const ACADEMY_PUZZLES: AcademyPuzzle[] = [
     id: 'pz-14',
     rating: 1680,
     difficulty: 'advanced',
-    themes: ['mateIn2'],
+    themes: ['deflection'],
     fen: '5rk1/5ppp/8/8/8/5Q2/1B3PPP/6K1 w - - 0 1',
     solution: ['f3f6', 'g7f6', 'b2f6'],
     titleAr: 'هجوم على مربع g7',
